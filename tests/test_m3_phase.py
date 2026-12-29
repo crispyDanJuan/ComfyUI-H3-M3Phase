@@ -540,10 +540,125 @@ class TestM3PhaseIntegration(unittest.TestCase):
             start_block=6,
             end_block=40,
             min_video_tokens=2048,
+            min_cosine_sim=0.15,
             preserve_residual=True,
+            taylor_mode="balanced_4",
+            taylor_damp=0.5,
             verbose=False,
         )
         self.assertIn(M3_PHASE_KEY, out_adv.wrappers["diffusion_model"])
+
+        (out_t4,) = H3M3PhasePatch().patch(mp, preset="phase20_taylor4", min_cosine_sim=0.20)
+        self.assertIn(M3_PHASE_KEY, out_t4.wrappers["diffusion_model"])
+
+
+class TestMinCosineSimAndTaylorSeer(unittest.TestCase):
+    def test_min_cosine_sim_safety_valve_clamps_merges(self):
+        # 2 frames x 8 patches: 2 identical (cos=1.0), 6 opposite (cos=-1.0)
+        va = 4
+        t_lat, f_tok, dim = 2, 8, 16
+        x = torch.zeros(va + t_lat * f_tok, dim)
+        base = torch.randn(f_tok, dim)
+        x[va : va + f_tok] = base
+        frame1 = -base.clone()
+        frame1[:2] = base[:2]
+        x[va + f_tok :] = frame1
+
+        layout = DummyLayout(
+            seq_len=x.shape[0],
+            segments=[(0, va, "text"), (va, x.shape[0], "video")],
+            signature=(va, t_lat, 4, 8, 0),
+        )
+        mod_seg = [(0, va, 1), (va, x.shape[0], 0)]
+        rope = torch.zeros(1, x.shape[0], 1, 8, 2, 2)
+
+        # Without safety valve (min_cosine_sim=-1.0): 75% forces 6 merges
+        _, _, _, _, st_free = merge_video_tokens(
+            x, mod_seg, rope, layout, ratio=0.75, min_video_tokens=0, min_cosine_sim=-1.0
+        )
+        self.assertIsNotNone(st_free)
+        self.assertEqual(st_free.n_merged, 6)
+
+        # With safety valve (min_cosine_sim=0.20): clamps down to only the 2 truly static pairs!
+        _, _, _, _, st_safe = merge_video_tokens(
+            x, mod_seg, rope, layout, ratio=0.75, min_video_tokens=0, min_cosine_sim=0.20
+        )
+        self.assertIsNotNone(st_safe)
+        self.assertEqual(st_safe.n_merged, 2)
+        self.assertEqual(sorted((st_safe.idx_a - va).tolist()), [0, 1])
+
+        # If threshold exceeds all pairs (e.g., all opposite, min_cosine_sim=0.5): noop
+        x_opp = x.clone()
+        x_opp[va + f_tok :] = -base
+        xo, _, _, _, st_none = merge_video_tokens(
+            x_opp, mod_seg, rope, layout, ratio=0.75, min_video_tokens=0, min_cosine_sim=0.50
+        )
+        self.assertIsNone(st_none)
+        self.assertIs(xo, x_opp)
+
+    def test_taylor_skip_steps_and_short_schedule_guard(self):
+        c4 = config_from_preset("phase20_taylor4")
+        self.assertEqual(c4.taylor_skip_steps(20), {7, 9, 12, 14})
+        self.assertEqual(c4.taylor_skip_steps(8), set())  # auto-disabled < 12 steps!
+        self.assertEqual(c4.taylor_skip_steps(4), set())
+
+        c3 = config_from_preset("phase20", taylor_mode="conservative_3")
+        self.assertEqual(c3.taylor_skip_steps(20), {8, 11, 14})
+
+        c_off = config_from_preset("phase20")
+        self.assertEqual(c_off.taylor_skip_steps(20), set())
+
+    def test_taylor_extrapolation_list_output_and_cfg_isolation(self):
+        class DualStreamModel(DummyMiniMaxH3Model):
+            def __init__(self):
+                super().__init__(num_blocks=10)
+                self.calls = 0
+
+            def _forward(self, x, timestep, context, transformer_options={}, **kwargs):
+                self.calls += 1
+                s = float(timestep.flatten()[0].item()) / 1000.0
+                branch = transformer_options.get("cond_or_uncond", [0])[0]
+                # Linear velocity v(s) = (1 + branch) * (2.0 + 4.0 * s)
+                v_vid = torch.full((2, 4), (1.0 + branch) * (2.0 + 4.0 * s))
+                v_aud = torch.full((2, 2), (1.0 + branch) * (1.0 - 2.0 * s))
+                return [v_vid, v_aud]
+
+        dm = DualStreamModel()
+        mp = DummyModelPatcher(dm)
+        cfg = config_from_preset(
+            "phase20_taylor4",
+            start_block=2,
+            end_block=6,
+            taylor_damp=1.0,  # damp=1.0 recovers linear velocity EXACTLY!
+            min_video_tokens=99999,
+        )
+        patched = apply_m3_phase(mp, cfg)
+        sigmas = torch.linspace(1.0, 0.0, 21)
+
+        # Simulate 20-step loop with 2 CFG branches (cond=0, uncond=1)
+        for step in range(20):
+            s = float(sigmas[step])
+            for branch in (0, 1):
+                to = {
+                    "wrappers": patched.wrappers,
+                    "sample_sigmas": sigmas,
+                    "sigmas": torch.tensor([s], dtype=torch.float32),
+                    "cond_or_uncond": [branch],
+                }
+                out = dm.forward(
+                    [torch.zeros(2, 4), torch.zeros(2, 2)],
+                    torch.tensor([s * 1000.0]),
+                    None,
+                    transformer_options=to,
+                )
+                exp_v = (1.0 + branch) * (2.0 + 4.0 * s)
+                exp_a = (1.0 + branch) * (1.0 - 2.0 * s)
+                self.assertAlmostEqual(out[0][0, 0].item(), exp_v, places=4)
+                self.assertAlmostEqual(out[1][0, 0].item(), exp_a, places=4)
+
+        # 20 steps x 2 branches = 40 total; 4 steps x 2 branches = 8 skipped -> 32 real calls!
+        self.assertEqual(dm.calls, 32)
+        patched.trigger_cleanup()
 
 
 if __name__ == "__main__":

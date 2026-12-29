@@ -3,7 +3,8 @@ from __future__ import annotations
 
 from .m3_phase import M3PhaseConfig, apply_m3_phase, config_from_preset
 
-PRESET_CHOICES = ["phase20", "phase8", "turbo4", "turbo4_hq", "off"]
+PRESET_CHOICES = ["phase20", "phase20_taylor4", "phase8", "turbo4", "turbo4_hq", "off"]
+TAYLOR_OVERRIDE_CHOICES = ["auto", "off", "conservative_3", "balanced_4"]
 
 
 class H3M3PhasePatch:
@@ -31,6 +32,7 @@ class H3M3PhasePatch:
                         "default": "phase20",
                         "tooltip": (
                             "phase20: 20-step no-LoRA (70% -> 45% -> 0% final polish); "
+                            "phase20_taylor4: 20-step + TaylorSeer-4 damped velocity extrapolation (+17% extra speed); "
                             "phase8: 8-step turbo LoRA (70% -> 45% -> 0% polish); "
                             "turbo4: 4-step turbo LoRA (75% -> 45%); "
                             "turbo4_hq: 4-step turbo with full-token final step (70% -> 45% -> 0%); "
@@ -60,6 +62,31 @@ class H3M3PhasePatch:
                         "tooltip": "Last transformer block where tokens stay merged (unmerged right after; tail blocks stay dense).",
                     },
                 ),
+                "taylor_mode": (
+                    TAYLOR_OVERRIDE_CHOICES,
+                    {
+                        "default": "auto",
+                        "tooltip": (
+                            "Optional 20+ step TaylorSeer damped 1st-order velocity extrapolation. "
+                            "auto = follow preset; conservative_3 = skip 3 mid-steps; balanced_4 = skip 4 mid-steps. "
+                            "Automatically disabled when total_steps < 12 (safe for 4/8-step turbo)."
+                        ),
+                    },
+                ),
+                "min_cosine_sim": (
+                    "FLOAT",
+                    {
+                        "default": -1.0,
+                        "min": -1.0,
+                        "max": 0.95,
+                        "step": 0.05,
+                        "tooltip": (
+                            "Motion safety valve: never merge pairs with cosine similarity below this floor. "
+                            "-1.0 = disabled (pure top-k). Note: at noisy block 6, static pairs typically sit in 0.17..0.45, "
+                            "so use 0.15..0.25 if protecting extreme fast-camera motion."
+                        ),
+                    },
+                ),
                 "verbose": (
                     "BOOLEAN",
                     {
@@ -70,13 +97,25 @@ class H3M3PhasePatch:
             },
         }
 
-    def patch(self, model, preset="phase20", start_block=6, end_block=40, verbose=False):
-        cfg = config_from_preset(
-            preset,
+    def patch(
+        self,
+        model,
+        preset="phase20",
+        start_block=6,
+        end_block=40,
+        taylor_mode="auto",
+        min_cosine_sim=-1.0,
+        verbose=False,
+    ):
+        overrides = dict(
             start_block=start_block,
             end_block=end_block,
+            min_cosine_sim=min_cosine_sim,
             verbose=verbose,
         )
+        if taylor_mode != "auto":
+            overrides["taylor_mode"] = taylor_mode
+        cfg = config_from_preset(preset, **overrides)
         return (apply_m3_phase(model, cfg),)
 
 
@@ -180,11 +219,41 @@ class H3M3PhaseAdvanced:
                         "tooltip": "Skip token merging when the video segment has fewer tokens than this threshold.",
                     },
                 ),
+                "min_cosine_sim": (
+                    "FLOAT",
+                    {
+                        "default": -1.0,
+                        "min": -1.0,
+                        "max": 0.95,
+                        "step": 0.05,
+                        "tooltip": (
+                            "Motion safety valve: never merge adjacent-frame pairs below this cosine similarity floor "
+                            "(-1.0 = disabled; recommended 0.15..0.25 for aggressive camera motion)."
+                        ),
+                    },
+                ),
                 "preserve_residual": (
                     "BOOLEAN",
                     {
                         "default": True,
                         "tooltip": "Restore exact half-difference residual 0.5*(x_b - x_a) upon unmerging (strongly recommended).",
+                    },
+                ),
+                "taylor_mode": (
+                    ["off", "conservative_3", "balanced_4"],
+                    {
+                        "default": "off",
+                        "tooltip": "Optional 20+ step TaylorSeer damped 1st-order velocity extrapolation (auto-off when steps < 12).",
+                    },
+                ),
+                "taylor_damp": (
+                    "FLOAT",
+                    {
+                        "default": 0.5,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Derivative damping factor for TaylorSeer velocity extrapolation (0.5 recommended).",
                     },
                 ),
                 "verbose": (
@@ -209,7 +278,10 @@ class H3M3PhaseAdvanced:
         start_block=6,
         end_block=40,
         min_video_tokens=2048,
+        min_cosine_sim=-1.0,
         preserve_residual=True,
+        taylor_mode="off",
+        taylor_damp=0.5,
         verbose=False,
     ):
         cfg = M3PhaseConfig(
@@ -222,7 +294,10 @@ class H3M3PhaseAdvanced:
             early_end=early_end_percent,
             mid_end=mid_end_percent,
             min_video_tokens=min_video_tokens,
+            min_cosine_sim=min_cosine_sim,
             preserve_residual=preserve_residual,
+            taylor_mode=taylor_mode,
+            taylor_damp=taylor_damp,
             enabled=enabled,
             verbose=verbose,
         )

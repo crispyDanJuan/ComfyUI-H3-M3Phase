@@ -36,9 +36,19 @@ LOGGER = logging.getLogger("ComfyUI-H3-M3Phase")
 M3_PHASE_KEY = "h3_m3_phase"
 
 
+TAYLOR_MODES = ("off", "conservative_3", "balanced_4")
+
+# Normalized progress targets for non-consecutive mid-step Taylor velocity extrapolation.
+# On 20 steps: conservative_3 -> {8, 11, 14}; balanced_4 -> {7, 9, 12, 14}.
+_TAYLOR_TARGETS: Dict[str, Tuple[float, ...]] = {
+    "conservative_3": (0.40, 0.55, 0.70),
+    "balanced_4": (0.35, 0.45, 0.60, 0.70),
+}
+
+
 @dataclass(frozen=True)
 class M3PhaseConfig:
-    """Configuration for M3-Phase temporal token merging on MiniMax H3."""
+    """Configuration for M3-Phase temporal token merging (+ optional TaylorSeer) on MiniMax H3."""
 
     preset: str = "phase20"
     start_block: int = 6
@@ -49,7 +59,11 @@ class M3PhaseConfig:
     early_end: float = 0.50
     mid_end: float = 0.75
     min_video_tokens: int = 2048
+    min_cosine_sim: float = -1.0
     preserve_residual: bool = True
+    taylor_mode: str = "off"
+    taylor_damp: float = 0.5
+    taylor_min_steps: int = 12
     enabled: bool = True
     verbose: bool = False
     fallback_total_steps: int = 20
@@ -62,6 +76,14 @@ class M3PhaseConfig:
 
         early_end = min(max(float(self.early_end), 0.0), 1.0)
         mid_end = min(max(float(self.mid_end), early_end), 1.0)
+        min_cosine_sim = min(max(float(self.min_cosine_sim), -1.0), 1.0)
+
+        taylor_mode = (self.taylor_mode or "off").strip().lower()
+        if taylor_mode not in TAYLOR_MODES:
+            LOGGER.warning("H3 M3-Phase: unknown taylor_mode %r; falling back to 'off'.", taylor_mode)
+            taylor_mode = "off"
+        taylor_damp = min(max(float(self.taylor_damp), 0.0), 1.0)
+        taylor_min_steps = max(4, int(self.taylor_min_steps))
 
         start_block = max(0, int(self.start_block))
         end_block = max(0, int(self.end_block))
@@ -90,9 +112,32 @@ class M3PhaseConfig:
             early_end=early_end,
             mid_end=mid_end,
             min_video_tokens=max(0, int(self.min_video_tokens)),
+            min_cosine_sim=min_cosine_sim,
+            taylor_mode=taylor_mode,
+            taylor_damp=taylor_damp,
+            taylor_min_steps=taylor_min_steps,
             fallback_total_steps=max(1, int(self.fallback_total_steps)),
             enabled=enabled,
         )
+
+    def taylor_skip_steps(self, total_steps: int) -> set:
+        """Compute safe non-consecutive mid-step indices for Taylor velocity extrapolation."""
+        if not self.enabled or self.taylor_mode == "off" or total_steps < self.taylor_min_steps:
+            return set()
+        targets = _TAYLOR_TARGETS.get(self.taylor_mode, ())
+        # Protect early composition steps (< 25%) and final polish steps (>= mid_end).
+        min_safe = max(3, int(total_steps * 0.25))
+        max_safe = min(total_steps - 2, int(round(total_steps * self.mid_end)) - 1)
+        skips: List[int] = []
+        for frac in targets:
+            idx = int(round(total_steps * frac))
+            if idx < min_safe or idx > max_safe:
+                continue
+            # Never skip two consecutive steps so 1st-order Taylor always has fresh velocity history.
+            if skips and (idx - skips[-1]) <= 1:
+                continue
+            skips.append(idx)
+        return set(skips)
 
     def ratio_for_progress(self, progress: float) -> float:
         """Return the merge ratio in [0, 1] for normalized step progress in [0, 1)."""
@@ -120,6 +165,23 @@ PRESETS: Dict[str, M3PhaseConfig] = {
         late_ratio=0.0,
         early_end=0.50,
         mid_end=0.75,
+        taylor_mode="off",
+        fallback_total_steps=20,
+    ),
+    # Validated 20-step no-LoRA + TaylorSeer-4 (RTX 5070 Ti 768p 56f: 45.39s; 124f: 112.89s):
+    #   Same M3-Phase20 schedule + damped 1st-order velocity extrapolation on steps {7, 9, 12, 14}.
+    #   Auto-disabled if total_steps < 12 so short turbo schedules stay safe.
+    "phase20_taylor4": M3PhaseConfig(
+        preset="phase20_taylor4",
+        start_block=6,
+        end_block=40,
+        early_ratio=0.70,
+        mid_ratio=0.45,
+        late_ratio=0.0,
+        early_end=0.50,
+        mid_end=0.75,
+        taylor_mode="balanced_4",
+        taylor_damp=0.5,
         fallback_total_steps=20,
     ),
     # 8-step turbo LoRA schedule (e.g. fl2v_turbo_8step):
@@ -233,6 +295,7 @@ def merge_video_tokens(
     ratio: float,
     *,
     min_video_tokens: int = 2048,
+    min_cosine_sim: float = -1.0,
     preserve_residual: bool = True,
 ) -> Tuple[torch.Tensor, List[Tuple[int, int, Any]], Optional[torch.Tensor], Any, Optional[MergeState]]:
     """Merge the top-`ratio` most static adjacent-frame video token pairs.
@@ -274,6 +337,10 @@ def merge_video_tokens(
     sim = F.cosine_similarity(v_a.float(), v_b.float(), dim=-1)
     flat_sim = sim.reshape(-1)
     n_merge = min(max(int(round(flat_sim.numel() * ratio)), 0), flat_sim.numel())
+    # Optional motion safety valve: never force-merge pairs below min_cosine_sim.
+    if min_cosine_sim > -1.0:
+        n_eligible = int((flat_sim >= float(min_cosine_sim)).sum().item())
+        n_merge = min(n_merge, n_eligible)
     if n_merge <= 0:
         return x, mod_segments, rope_freqs, layout, None
 
@@ -418,11 +485,52 @@ class H3M3PhaseRuntime:
         self._fallback_step = 0
         self._logged: set = set()
         self.last_step_stats: List[Dict[str, Any]] = []
+        # Per-branch (cond_or_uncond) 2-slot velocity history for optional TaylorSeer extrapolation.
+        self._taylor_hist: Dict[Any, List[Tuple[float, Any]]] = {}
+        self.taylor_skipped_count: int = 0
 
     def reset(self) -> None:
         self._fallback_step = 0
         self._logged.clear()
         self.last_step_stats.clear()
+        self._taylor_hist.clear()
+        self.taylor_skipped_count = 0
+
+    @staticmethod
+    def _resolve_sigma(transformer_options: Dict[str, Any], timestep: Any) -> Optional[float]:
+        sigmas = transformer_options.get("sigmas")
+        if torch.is_tensor(sigmas) and sigmas.numel() > 0:
+            return float(sigmas.detach().float().reshape(-1)[0].item())
+        if torch.is_tensor(timestep) and timestep.numel() > 0:
+            t_raw = float(timestep.detach().float().reshape(-1)[0].item())
+            return t_raw / 1000.0 if t_raw > 10.0 else t_raw
+        return None
+
+    @staticmethod
+    def _clone_output(out: Any) -> Any:
+        if torch.is_tensor(out):
+            return out.detach().clone()
+        if isinstance(out, list):
+            return [t.detach().clone() if torch.is_tensor(t) else t for t in out]
+        if isinstance(out, tuple):
+            return tuple(t.detach().clone() if torch.is_tensor(t) else t for t in out)
+        return out
+
+    @staticmethod
+    def _extrapolate_output(out0: Any, out1: Any, factor: float) -> Any:
+        if torch.is_tensor(out1) and torch.is_tensor(out0):
+            return (out1 + factor * (out1 - out0)).to(dtype=out1.dtype)
+        if isinstance(out1, list) and isinstance(out0, list) and len(out1) == len(out0):
+            return [
+                (a + factor * (a - b)).to(dtype=a.dtype) if (torch.is_tensor(a) and torch.is_tensor(b)) else a
+                for b, a in zip(out0, out1)
+            ]
+        if isinstance(out1, tuple) and isinstance(out0, tuple) and len(out1) == len(out0):
+            return tuple(
+                (a + factor * (a - b)).to(dtype=a.dtype) if (torch.is_tensor(a) and torch.is_tensor(b)) else a
+                for b, a in zip(out0, out1)
+            )
+        return out1
 
     def _log_once(self, key: Any, msg: str) -> None:
         if self.config.verbose and key not in self._logged:
@@ -452,6 +560,7 @@ class H3M3PhaseRuntime:
                             layout,
                             ratio,
                             min_video_tokens=cfg.min_video_tokens,
+                            min_cosine_sim=cfg.min_cosine_sim,
                             preserve_residual=cfg.preserve_residual,
                         )
                     if st is not None:
@@ -525,6 +634,30 @@ class H3M3PhaseRuntime:
             fallback_step=self._fallback_step,
             fallback_total_steps=self.config.fallback_total_steps,
         )
+
+        # Optional TaylorSeer damped 1st-order velocity extrapolation (20+ step schedules only).
+        skip_steps = self.config.taylor_skip_steps(total_steps)
+        branch_key = tuple(to_in.get("cond_or_uncond", (0,)))
+        sigma_now = self._resolve_sigma(to_in, timestep) if skip_steps else None
+        if step_idx == 0 and self._taylor_hist:
+            self._taylor_hist.clear()
+
+        if skip_steps and (step_idx in skip_steps) and sigma_now is not None:
+            hist = self._taylor_hist.get(branch_key, [])
+            if len(hist) >= 2:
+                (s0, o0), (s1, o1) = hist[-2], hist[-1]
+                ds = s1 - s0
+                if abs(ds) > 1e-6:
+                    ratio_s = max(-1.5, min(1.5, (sigma_now - s1) / ds))
+                    factor = self.config.taylor_damp * ratio_s
+                    self.taylor_skipped_count += 1
+                    self._log_once(
+                        ("taylor_skip", step_idx),
+                        f"step {step_idx + 1}/{total_steps} TaylorSeer skip (damp={self.config.taylor_damp:.2f}, factor={factor:+.3f})",
+                    )
+                    self._fallback_step += 1
+                    return self._extrapolate_output(o0, o1, factor)
+
         ratio = self.config.ratio_for_progress(progress)
 
         if ratio <= 0.0:
@@ -533,9 +666,15 @@ class H3M3PhaseRuntime:
                 f"step {step_idx + 1}/{total_steps} ratio=0.00 (full tokens)",
             )
             try:
-                return executor(x, timestep, context, to_in, **kwargs)
+                out = executor(x, timestep, context, to_in, **kwargs)
             finally:
                 self._fallback_step += 1
+            if skip_steps and sigma_now is not None:
+                hist = self._taylor_hist.setdefault(branch_key, [])
+                hist.append((sigma_now, self._clone_output(out)))
+                if len(hist) > 2:
+                    hist.pop(0)
+            return out
 
         # Shallow-copy patches_replace["dit"] so per-step wrapping never mutates shared options
         # and automatically wraps BlockSparseAttention regardless of node connection order.
@@ -553,10 +692,17 @@ class H3M3PhaseRuntime:
             )
 
         try:
-            return executor(x, timestep, context, to, **kwargs)
+            out = executor(x, timestep, context, to, **kwargs)
         finally:
             step_box.clear()
             self._fallback_step += 1
+
+        if skip_steps and sigma_now is not None:
+            hist = self._taylor_hist.setdefault(branch_key, [])
+            hist.append((sigma_now, self._clone_output(out)))
+            if len(hist) > 2:
+                hist.pop(0)
+        return out
 
 
 def _is_minimax_h3_model(diffusion_model: Any) -> bool:
@@ -676,6 +822,7 @@ class DirectModelPatchHandle:
                                 layout,
                                 ratio,
                                 min_video_tokens=handle.config.min_video_tokens,
+                                min_cosine_sim=handle.config.min_cosine_sim,
                                 preserve_residual=handle.config.preserve_residual,
                             )
                             if st is not None:
