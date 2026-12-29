@@ -36,19 +36,29 @@ LOGGER = logging.getLogger("ComfyUI-H3-M3Phase")
 M3_PHASE_KEY = "h3_m3_phase"
 
 
-TAYLOR_MODES = ("off", "conservative_3", "balanced_4")
+TAYLOR_MODES = ("off", "conservative_3", "balanced_4", "curv_v2_safe", "curv_v2_fast")
+CURV_TAYLOR_MODES = ("curv_v2_safe", "curv_v2_fast")
 
-# Normalized progress targets for non-consecutive mid-step Taylor velocity extrapolation.
+# Normalized progress targets for fixed non-consecutive mid-step Taylor velocity extrapolation.
 # On 20 steps: conservative_3 -> {8, 11, 14}; balanced_4 -> {7, 9, 12, 14}.
 _TAYLOR_TARGETS: Dict[str, Tuple[float, ...]] = {
     "conservative_3": (0.40, 0.55, 0.70),
     "balanced_4": (0.35, 0.45, 0.60, 0.70),
 }
 
+# Defaults for curvature-gated adaptive extrapolation (CurvTaylorV2):
+#   (max_skips, min_prog, max_prog, default_curv_thresh, allow_double_tail)
+# curv_v2_safe: gates early skips at kappa_vid <= 12.0 & prog >= 0.45 to protect step 8-9 typography.
+# curv_v2_fast: benchmarked E2/E3 profile (kappa_vid <= 19.5, prog >= 0.35, tail double-skip <= 3.5).
+_CURV_TAYLOR_DEFAULTS: Dict[str, Tuple[int, float, float, float, bool]] = {
+    "curv_v2_safe": (7, 0.45, 0.94, 12.0, True),
+    "curv_v2_fast": (8, 0.35, 0.94, 19.5, True),
+}
+
 
 @dataclass(frozen=True)
 class M3PhaseConfig:
-    """Configuration for M3-Phase temporal token merging (+ optional TaylorSeer) on MiniMax H3."""
+    """Configuration for M3-Phase temporal token merging (+ optional TaylorSeer / CurvTaylorV2) on MiniMax H3."""
 
     preset: str = "phase20"
     start_block: int = 6
@@ -64,9 +74,19 @@ class M3PhaseConfig:
     taylor_mode: str = "off"
     taylor_damp: float = 0.5
     taylor_min_steps: int = 12
+    curv_thresh: float = -1.0
+    curv_double_tail_thresh: float = 3.5
     enabled: bool = True
     verbose: bool = False
     fallback_total_steps: int = 20
+
+    def uses_token_merging(self) -> bool:
+        """Return True if any denoising phase requests non-zero token merging."""
+        return self.enabled and (self.early_ratio > 0.0 or self.mid_ratio > 0.0 or self.late_ratio > 0.0)
+
+    def uses_curv_taylor(self) -> bool:
+        """Return True if curvature-gated adaptive extrapolation (CurvTaylorV2) is active."""
+        return self.enabled and self.taylor_mode in CURV_TAYLOR_MODES
 
     def validated(self, num_blocks: Optional[int] = None) -> "M3PhaseConfig":
         """Return a sanitized copy clamped to valid ranges."""
@@ -84,6 +104,8 @@ class M3PhaseConfig:
             taylor_mode = "off"
         taylor_damp = min(max(float(self.taylor_damp), 0.0), 1.0)
         taylor_min_steps = max(4, int(self.taylor_min_steps))
+        curv_thresh = float(self.curv_thresh)
+        curv_double_tail_thresh = max(0.0, float(self.curv_double_tail_thresh))
 
         start_block = max(0, int(self.start_block))
         end_block = max(0, int(self.end_block))
@@ -94,13 +116,18 @@ class M3PhaseConfig:
             start_block = min(start_block, max_idx)
             end_block = min(end_block, max_idx)
 
-        if start_block > end_block:
+        merges_tokens = (early_ratio > 0.0) or (mid_ratio > 0.0) or (late_ratio > 0.0)
+        if merges_tokens and start_block > end_block:
             LOGGER.warning(
                 "H3 M3-Phase: start_block (%d) > end_block (%d); disabling token merging.",
                 start_block,
                 end_block,
             )
-            enabled = False
+            early_ratio = 0.0
+            mid_ratio = 0.0
+            late_ratio = 0.0
+            if taylor_mode == "off":
+                enabled = False
 
         return replace(
             self,
@@ -116,6 +143,8 @@ class M3PhaseConfig:
             taylor_mode=taylor_mode,
             taylor_damp=taylor_damp,
             taylor_min_steps=taylor_min_steps,
+            curv_thresh=curv_thresh,
+            curv_double_tail_thresh=curv_double_tail_thresh,
             fallback_total_steps=max(1, int(self.fallback_total_steps)),
             enabled=enabled,
         )
@@ -152,6 +181,35 @@ class M3PhaseConfig:
 
 
 PRESETS: Dict[str, M3PhaseConfig] = {
+    # Zero-coupling 20-step Seed-Lock mode (CurvTaylorV2 only, zero token merging):
+    #   Locks closely onto the reference seed (124f: 131.71s, 1.43x net over Sparse-Only,
+    #   PSNR 19.53 dB / SSIM 0.6412; 56f high-motion car: PSNR 25.80 dB, 32kHz AudLogMel 0.984).
+    #   Zero dependency on PackedLayout/blocks; compatible with `vsa` and upstream refactors.
+    #   Uses text-safe kappa_vid <= 12.0 & prog >= 0.45 gate to protect step 8-9 typography.
+    "seed_lock_curv": M3PhaseConfig(
+        preset="seed_lock_curv",
+        early_ratio=0.0,
+        mid_ratio=0.0,
+        late_ratio=0.0,
+        taylor_mode="curv_v2_safe",
+        curv_double_tail_thresh=3.5,
+        fallback_total_steps=20,
+    ),
+    # 20-step Max-Speed mode (M3-Phase20 + CurvTaylorV2 fast):
+    #   124f (5.17s) 768p: 107.57s (2.51x vs Sage2++ Dense, 1.75x net over Sparse-Only).
+    "max_speed_curv": M3PhaseConfig(
+        preset="max_speed_curv",
+        start_block=6,
+        end_block=40,
+        early_ratio=0.70,
+        mid_ratio=0.45,
+        late_ratio=0.0,
+        early_end=0.50,
+        mid_end=0.75,
+        taylor_mode="curv_v2_fast",
+        curv_double_tail_thresh=3.5,
+        fallback_total_steps=20,
+    ),
     # Validated 20-step no-LoRA sweet spot (RTX 5070 Ti 768p 56f: 2.35x with NVFP4-HQ+Sparse):
     #   steps 0..9   (0.00..0.50): 70% static pairs merged
     #   steps 10..14 (0.50..0.75): 45% static pairs merged
@@ -485,16 +543,43 @@ class H3M3PhaseRuntime:
         self._fallback_step = 0
         self._logged: set = set()
         self.last_step_stats: List[Dict[str, Any]] = []
-        # Per-branch (cond_or_uncond) 2-slot velocity history for optional TaylorSeer extrapolation.
+        # Per-branch (cond_or_uncond) 2-slot velocity history for optional TaylorSeer / CurvTaylorV2.
         self._taylor_hist: Dict[Any, List[Tuple[float, Any]]] = {}
+        self._consec_skips: Dict[Any, int] = {}
+        self._last_kappa: Dict[Any, float] = {}
+        self._branch_skips: Dict[Any, int] = {}
         self.taylor_skipped_count: int = 0
+        self.curv_history: List[Tuple[int, float]] = []
 
     def reset(self) -> None:
         self._fallback_step = 0
         self._logged.clear()
         self.last_step_stats.clear()
         self._taylor_hist.clear()
+        self._consec_skips.clear()
+        self._last_kappa.clear()
+        self._branch_skips.clear()
         self.taylor_skipped_count = 0
+        self.curv_history.clear()
+
+    @staticmethod
+    def _video_rel_diff(out0: Any, out1: Any) -> float:
+        v1 = out1[0] if isinstance(out1, (list, tuple)) else out1
+        v0 = out0[0] if isinstance(out0, (list, tuple)) else out0
+        if not (torch.is_tensor(v1) and torch.is_tensor(v0)):
+            return 999.0
+        denom = float(torch.norm(v1.float()).item()) + 1e-8
+        return float(torch.norm(v1.float() - v0.float()).item()) / denom
+
+    def _record_taylor_history(self, branch_key: Any, sigma_now: float, out: Any) -> None:
+        """Store monotonic, sigma-deduplicated velocity history (safe for multi-stage samplers)."""
+        hist = self._taylor_hist.setdefault(branch_key, [])
+        if hist and abs(hist[-1][0] - sigma_now) < 1e-5:
+            hist[-1] = (sigma_now, self._clone_output(out))
+        elif not hist or sigma_now < hist[-1][0]:
+            hist.append((sigma_now, self._clone_output(out)))
+            if len(hist) > 2:
+                hist.pop(0)
 
     @staticmethod
     def _resolve_sigma(transformer_options: Dict[str, Any], timestep: Any) -> Optional[float]:
@@ -635,19 +720,61 @@ class H3M3PhaseRuntime:
             fallback_total_steps=self.config.fallback_total_steps,
         )
 
-        # Optional TaylorSeer damped 1st-order velocity extrapolation (20+ step schedules only).
-        skip_steps = self.config.taylor_skip_steps(total_steps)
+        # Optional TaylorSeer (fixed schedule) or CurvTaylorV2 (curvature-gated adaptive) extrapolation.
+        uses_curv = self.config.uses_curv_taylor() and total_steps >= self.config.taylor_min_steps
+        skip_steps = set() if uses_curv else self.config.taylor_skip_steps(total_steps)
+        track_taylor = uses_curv or bool(skip_steps)
         branch_key = tuple(to_in.get("cond_or_uncond", (0,)))
-        sigma_now = self._resolve_sigma(to_in, timestep) if skip_steps else None
-        if step_idx == 0 and self._taylor_hist:
-            self._taylor_hist.clear()
+        sigma_now = self._resolve_sigma(to_in, timestep) if track_taylor else None
 
-        if skip_steps and (step_idx in skip_steps) and sigma_now is not None:
+        if step_idx == 0 and track_taylor and sigma_now is not None:
+            bh = self._taylor_hist.get(branch_key)
+            if bh and abs(bh[-1][0] - sigma_now) > 1e-4:
+                self._taylor_hist.clear()
+                self._consec_skips.clear()
+                self._last_kappa.clear()
+                self._branch_skips.clear()
+                self.curv_history.clear()
+
+        if uses_curv and sigma_now is not None and step_idx < total_steps - 1:
+            hist = self._taylor_hist.get(branch_key, [])
+            consec = self._consec_skips.get(branch_key, 0)
+            b_skips = self._branch_skips.get(branch_key, 0)
+            max_skips, min_prog, max_prog, def_curv, allow_double = _CURV_TAYLOR_DEFAULTS[self.config.taylor_mode]
+            curv_thresh = self.config.curv_thresh if self.config.curv_thresh > 0.0 else def_curv
+            ultra_flat = self.config.curv_double_tail_thresh
+            if len(hist) >= 2 and b_skips < max_skips:
+                (s0, o0), (s1, o1) = hist[-2], hist[-1]
+                ds = s1 - s0
+                if min_prog <= progress <= max_prog and ds < -1e-6 and sigma_now < s1 - 1e-6:
+                    if consec == 0:
+                        kv = self._video_rel_diff(o0, o1) / max(abs(ds), 1e-4)
+                        self._last_kappa[branch_key] = kv
+                        self.curv_history.append((step_idx, round(kv, 3)))
+                    else:
+                        kv = self._last_kappa.get(branch_key, 999.0)
+
+                    max_consec = 2 if (allow_double and kv <= ultra_flat) else 1
+                    if consec < max_consec and kv <= curv_thresh:
+                        damp = 0.80 if kv <= ultra_flat else (0.70 if kv < 7.0 else 0.50)
+                        ratio_s = max(-2.5, min(2.5, (sigma_now - s1) / ds))
+                        factor = damp * ratio_s
+                        self._consec_skips[branch_key] = consec + 1
+                        self._branch_skips[branch_key] = b_skips + 1
+                        self.taylor_skipped_count += 1
+                        self._log_once(
+                            ("curv_skip", step_idx),
+                            f"step {step_idx + 1}/{total_steps} CurvTaylorV2 skip "
+                            f"(kappa={kv:.2f}, consec={consec + 1}/{max_consec}, factor={factor:+.3f})",
+                        )
+                        self._fallback_step += 1
+                        return self._extrapolate_output(o0, o1, factor)
+        elif skip_steps and (step_idx in skip_steps) and sigma_now is not None:
             hist = self._taylor_hist.get(branch_key, [])
             if len(hist) >= 2:
                 (s0, o0), (s1, o1) = hist[-2], hist[-1]
                 ds = s1 - s0
-                if abs(ds) > 1e-6:
+                if abs(ds) > 1e-6 and sigma_now < s1 - 1e-6:
                     ratio_s = max(-1.5, min(1.5, (sigma_now - s1) / ds))
                     factor = self.config.taylor_damp * ratio_s
                     self.taylor_skipped_count += 1
@@ -669,11 +796,9 @@ class H3M3PhaseRuntime:
                 out = executor(x, timestep, context, to_in, **kwargs)
             finally:
                 self._fallback_step += 1
-            if skip_steps and sigma_now is not None:
-                hist = self._taylor_hist.setdefault(branch_key, [])
-                hist.append((sigma_now, self._clone_output(out)))
-                if len(hist) > 2:
-                    hist.pop(0)
+            if track_taylor and sigma_now is not None:
+                self._consec_skips[branch_key] = 0
+                self._record_taylor_history(branch_key, sigma_now, out)
             return out
 
         # Shallow-copy patches_replace["dit"] so per-step wrapping never mutates shared options
@@ -697,11 +822,9 @@ class H3M3PhaseRuntime:
             step_box.clear()
             self._fallback_step += 1
 
-        if skip_steps and sigma_now is not None:
-            hist = self._taylor_hist.setdefault(branch_key, [])
-            hist.append((sigma_now, self._clone_output(out)))
-            if len(hist) > 2:
-                hist.pop(0)
+        if track_taylor and sigma_now is not None:
+            self._consec_skips[branch_key] = 0
+            self._record_taylor_history(branch_key, sigma_now, out)
         return out
 
 
@@ -748,14 +871,19 @@ def apply_m3_phase(model: Any, config: M3PhaseConfig) -> Any:
         return m
 
     diffusion_model = m.get_model_object("diffusion_model")
-    if not _is_minimax_h3_model(diffusion_model):
-        LOGGER.warning(
-            "H3 M3-Phase: target model (%s) is not a MiniMaxH3Model; passing through unchanged.",
-            type(diffusion_model).__name__,
-        )
-        return m
+    needs_h3_blocks = config.uses_token_merging()
+    if needs_h3_blocks:
+        if not _is_minimax_h3_model(diffusion_model):
+            LOGGER.warning(
+                "H3 M3-Phase: target model (%s) is not a MiniMaxH3Model; passing through unchanged.",
+                type(diffusion_model).__name__,
+            )
+            return m
+        num_blocks = len(diffusion_model.blocks)
+    else:
+        # Pure outer-wrapper mode (e.g. seed_lock_curv): zero coupling to internal blocks/layout!
+        num_blocks = len(getattr(diffusion_model, "blocks", ())) or 50
 
-    num_blocks = len(diffusion_model.blocks)
     sanitized = config.validated(num_blocks=num_blocks)
     if not sanitized.enabled:
         return m

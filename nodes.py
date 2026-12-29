@@ -3,8 +3,17 @@ from __future__ import annotations
 
 from .m3_phase import M3PhaseConfig, apply_m3_phase, config_from_preset
 
-PRESET_CHOICES = ["phase20", "phase20_taylor4", "phase8", "turbo4", "turbo4_hq", "off"]
-TAYLOR_OVERRIDE_CHOICES = ["auto", "off", "conservative_3", "balanced_4"]
+PRESET_CHOICES = [
+    "seed_lock_curv",
+    "max_speed_curv",
+    "phase20",
+    "phase20_taylor4",
+    "phase8",
+    "turbo4",
+    "turbo4_hq",
+    "off",
+]
+TAYLOR_OVERRIDE_CHOICES = ["auto", "off", "conservative_3", "balanced_4", "curv_v2_safe", "curv_v2_fast"]
 
 
 class H3M3PhasePatch:
@@ -29,10 +38,12 @@ class H3M3PhasePatch:
                 "preset": (
                     PRESET_CHOICES,
                     {
-                        "default": "phase20",
+                        "default": "seed_lock_curv",
                         "tooltip": (
-                            "phase20: 20-step no-LoRA (70% -> 45% -> 0% final polish); "
-                            "phase20_taylor4: 20-step + TaylorSeer-4 damped velocity extrapolation (+17% extra speed); "
+                            "seed_lock_curv: [Recommended 20-step] Zero-coupling CurvTaylorV2 (no token merge; locks seed, compatible with vsa, text-safe kappa<=12); "
+                            "max_speed_curv: [20-step Max Speed] M3-Phase20 + CurvTaylorV2 fast (124f ~108s / 2.51x); "
+                            "phase20: 20-step M3-Phase only (70% -> 45% -> 0% final polish); "
+                            "phase20_taylor4: 20-step M3-Phase + fixed TaylorSeer-4; "
                             "phase8: 8-step turbo LoRA (70% -> 45% -> 0% polish); "
                             "turbo4: 4-step turbo LoRA (75% -> 45%); "
                             "turbo4_hq: 4-step turbo with full-token final step (70% -> 45% -> 0%); "
@@ -67,9 +78,10 @@ class H3M3PhasePatch:
                     {
                         "default": "auto",
                         "tooltip": (
-                            "Optional 20+ step TaylorSeer damped 1st-order velocity extrapolation. "
-                            "auto = follow preset; conservative_3 = skip 3 mid-steps; balanced_4 = skip 4 mid-steps. "
-                            "Automatically disabled when total_steps < 12 (safe for 4/8-step turbo)."
+                            "Optional 12+ step velocity extrapolation. "
+                            "auto = follow preset; curv_v2_safe = curvature-gated adaptive (text-safe kappa<=12 + tail double-skip); "
+                            "curv_v2_fast = curvature-gated max speed (kappa<=19.5 + tail double-skip); "
+                            "conservative_3 / balanced_4 = fixed mid-step skips. Auto-disabled when total_steps < 12."
                         ),
                     },
                 ),
@@ -240,10 +252,10 @@ class H3M3PhaseAdvanced:
                     },
                 ),
                 "taylor_mode": (
-                    ["off", "conservative_3", "balanced_4"],
+                    ["off", "conservative_3", "balanced_4", "curv_v2_safe", "curv_v2_fast"],
                     {
                         "default": "off",
-                        "tooltip": "Optional 20+ step TaylorSeer damped 1st-order velocity extrapolation (auto-off when steps < 12).",
+                        "tooltip": "Optional 12+ step velocity extrapolation (curv_v2_safe/fast = curvature-gated adaptive; auto-off when steps < 12).",
                     },
                 ),
                 "taylor_damp": (
@@ -253,7 +265,27 @@ class H3M3PhaseAdvanced:
                         "min": 0.0,
                         "max": 1.0,
                         "step": 0.05,
-                        "tooltip": "Derivative damping factor for TaylorSeer velocity extrapolation (0.5 recommended).",
+                        "tooltip": "Derivative damping factor for fixed TaylorSeer modes (0.5 recommended).",
+                    },
+                ),
+                "curv_thresh": (
+                    "FLOAT",
+                    {
+                        "default": -1.0,
+                        "min": -1.0,
+                        "max": 40.0,
+                        "step": 0.5,
+                        "tooltip": "CurvTaylorV2 max video velocity curvature kappa for skipping (-1.0 = mode default: 12.0 safe / 19.5 fast).",
+                    },
+                ),
+                "curv_double_tail_thresh": (
+                    "FLOAT",
+                    {
+                        "default": 3.5,
+                        "min": 0.0,
+                        "max": 15.0,
+                        "step": 0.5,
+                        "tooltip": "CurvTaylorV2 ultra-flat curvature threshold allowing 2 consecutive tail skips (3.5 recommended; 0 = single-skip only).",
                     },
                 ),
                 "verbose": (
@@ -282,6 +314,8 @@ class H3M3PhaseAdvanced:
         preserve_residual=True,
         taylor_mode="off",
         taylor_damp=0.5,
+        curv_thresh=-1.0,
+        curv_double_tail_thresh=3.5,
         verbose=False,
     ):
         cfg = M3PhaseConfig(
@@ -298,6 +332,8 @@ class H3M3PhaseAdvanced:
             preserve_residual=preserve_residual,
             taylor_mode=taylor_mode,
             taylor_damp=taylor_damp,
+            curv_thresh=curv_thresh,
+            curv_double_tail_thresh=curv_double_tail_thresh,
             enabled=enabled,
             verbose=verbose,
         )

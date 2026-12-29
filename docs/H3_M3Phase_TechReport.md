@@ -552,6 +552,32 @@ class M3PhaseV2Controller:
 
 ---
 
+## 7. 第六代演进（Gen 6 / v1.1.0）：`CurvTaylorV2` 零耦合保种子路线与 Hadamard 量化证伪
+
+在 `v1.0.0` 发布后，针对长视频（124 帧）下“如何不牺牲种子忠实度、不耦合 H3 内部 `LayoutProxy` 且兼容 `vsa`”的核心工程痛点，我们进一步开展了第六代实测（Gen 6），取得两项重要成果：
+
+### 7.1 `CurvTaylorV2`（曲率门控自适应外推）：124 帧双路线实测突破
+
+`CurvTaylorV2` 仅在 `WrappersMP.DIFFUSION_MODEL` 外层监测视频速度场相对曲率 $\kappa_{\text{vid}} = \frac{\|v_1 - v_0\|_2 / (\|v_1\|_2 + \epsilon)}{\max(|\Delta\sigma|, 10^{-4})}$，完全不接触 `PackedLayout` / `mod_segments` / `rope_freqs`；当轨迹进入超平坦尾段（$\kappa_{\text{vid}} \le 3.5$）时允许连续跳两步，并按 `(branch, sigma)` 单调去重以兼容高阶/多阶段采样器。
+
+- **124 帧 (`5.17s`, `1344×768`, 20 步, `NVFP4-HQ + Sage2++`, `seed=2026`) 同条件对比**：
+  - **路线 1 (`E2`: `Sp(0.2) + CurvTaylorV2`, 零 M3)**：**`131.71s`**（`2.05×` vs Dense `269.52s`，相对 `Sparse-Only 187.76s` 净提速 **`1.43×` / 省 `56.1s`**），`PSNR = 19.53 dB`、`SSIM = 0.6412`、`ROI SSIM = 0.5444`——几乎锁死 `Sparse-Only`（`19.77 dB / 0.6612`），在速度和保真度上对单开 `Sp + M3`（`143.15s`, `14.98 dB / 0.4723`）实现**严格帕累托碾压**，且 100% 零内部耦合（兼容 `vsa`）。
+  - **路线 2 (`E3`: `Sp(0.2) + M3-Phase20 + CurvTaylorV2`)**：**`107.57s`**（`2.51×` vs Dense / **`1.75×` 净提速** over `Sparse-Only`，省 `80.2s`），刷新 124 帧 20 步吞吐纪录。
+  - 1:1 实拍对照见 `./h3_two_routes_124f.png`。
+
+### 7.2 三盲点全模态审计与 `curv_v2_safe`（$\kappa_{\text{vid}} \le 12.0$）文字保护阀
+
+针对 `E2` 尾段连跳在 `56f 768p / 20 步` 补测三大盲点（相对 `Sparse-Only Ref`）：
+1. **高动态漂移赛车（`seed=42`）**：`69.34s → 50.65s`（`1.37×`），`PSNR = 25.80 dB`、`SSIM = 0.8560`、`ROI = 0.8220`、32 kHz 音频 `Log-Mel Cos = 0.9840 (L1 = 0.374)`、`RMS r = 0.9672`，1:1 放大（`./h3_audit_car_1to1.png`）与原图几无差异。
+2. **静态口播 + 清晰招牌（`seed=108`, `'MINIMAX H3 STUDIO 2026'`）**：五官口型与音频高度稳定（`PSNR 25.57 dB / SSIM 0.930`，32 kHz `Log-Mel 0.9816–0.9886 / RMS r 0.9724–0.9844`）；但 1:1 肉眼审计捕获到 **Step 8–9 视频曲率仍高达 `15.3–17.4`**，过早首跳会导致 `'MINIMAX'` 局部笔画轻微变形（`E1` 跳 Step 8 变 `MNMNAX`，`E2` 跳 Step 9 变 `MINMMAX`）。因此 `v1.1.0` 正式预设 `seed_lock_curv` 采用 **`curv_v2_safe`（`prog ≥ 0.45` 且 $\kappa_{\text{vid}} \le 12.0$ 才允许首跳，尾段 $\kappa_{\text{vid}} \le 3.5$ 允许双跳）** 消除早跳伤字隐患。
+
+### 7.3 Hadamard 正交旋转量化（NVFP4 & INT8）实测证伪
+
+- **对 `NVFP4-HQ` 剩余 30 层 BF16 强转 NVFP4 + $H_{128}$ 旋转**：仅省 `~1.70 GB` 显存，**0 提速**（`67.60s → 67.92s / 68.56s`），画质反而下降（`PSNR 16.32 / 15.33 dB`），且加 $H_{128}$ 比不旋转更差（原因：Blackwell NVFP4 自带 16-元素微块 FP8 缩放，128 通道旋转反将离群值跨 8 个微块涂抹污染）。
+- **对 INT8**：本机 `int8_convrot` 权重头部实测已出厂内置 `{"format": "int8_tensorwise", "convrot": true, "convrot_groupsize": 256}`；且 RTX 5070 Ti 上 `INT8 _int_mm + H128`（`14.13 ms`）与 `BF16`（`14.31 ms`）近乎无速差，确认无需再沿此方向投入。
+
+---
+
 ## 6. 实战配置速查表、实验局限性与参考索引
 
 ### 6.1 RTX 5070 Ti (16 GB) Windows 生产级“黄金配置”
@@ -587,6 +613,8 @@ class M3PhaseV2Controller:
   - `./h3_squeeze_20step.png`（Gen 5A：`start_percent = 0.05 / 0.00` 文字乱码排雷对照图）
   - `./h3_sage2_20step.png`（Gen 5B：`SageAttention 2++` + `Sparse(0.20)` + `M3-Phase20` + `TaylorSeer-4` 六行 1:1 放大对照图，`45.39s`）
   - `./h3_long124f_20step.png`（Gen 5C：5.17 秒 / 124 帧中长视频分镜与手部拉花 1:1 对照图，`112.89s` & Upgrade 4 校准）
+  - `./h3_two_routes_124f.png`（Gen 6：124 帧 `Dense Ref` vs `Seed-Lock E2 (131.71s, SSIM 0.6412)` vs `Max-Speed E3 (107.57s, 2.51×)` 双路线对照图）
+  - `./h3_audit_car_1to1.png`（Gen 6：56 帧高动态漂移赛车 `Sparse-Only` vs `CurvTaylorV2 E2 (50.65s, PSNR 25.80 dB, 32kHz LogMel 0.984)` 1:1 审计图）
 - **历史探索实验归档清单**（本地完整日志保留于实验归档目录，公开发布版已脱敏去除个人本机路径）：
   - Gen 1 权重谱分析：`exp_pmsm_vs_neon.py` / `exp_out.txt`
   - Gen 2 激活谱与 OASF：`exp_real_activations_h3.py` / `exp_real_out.txt` / `exp_ab_768p_out.txt`

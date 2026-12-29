@@ -661,5 +661,130 @@ class TestMinCosineSimAndTaylorSeer(unittest.TestCase):
         patched.trigger_cleanup()
 
 
+class TestCurvTaylorV2(unittest.TestCase):
+    def test_seed_lock_curv_zero_coupling_on_generic_model(self):
+        # Pure outer-wrapper preset must attach cleanly even to a model without .blocks / PackedLayout!
+        class GenericDualStreamModel:
+            def __init__(self):
+                self.calls = 0
+
+            def forward(self, x, timestep, context, transformer_options={}, **kwargs):
+                wrappers = []
+                for wlist in transformer_options.get("wrappers", {}).get("diffusion_model", {}).values():
+                    wrappers.extend(wlist)
+
+                def run(idx, cx, ct, cc, cto, **kw):
+                    if idx >= len(wrappers):
+                        self.calls += 1
+                        s = float(ct.flatten()[0].item()) / 1000.0
+                        # Nearly flat velocity -> low curvature kappa -> triggers skips & tail double-skips!
+                        return [
+                            torch.full((2, 4), 10.0 + 0.5 * s),
+                            torch.full((2, 2), 5.0 - 0.2 * s),
+                        ]
+                    return wrappers[idx](
+                        lambda nx, nt, nc, nto, **nkw: run(idx + 1, nx, nt, nc, nto, **nkw),
+                        cx, ct, cc, cto, **kw,
+                    )
+
+                return run(0, x, timestep, context, transformer_options, **kwargs)
+
+        dm = GenericDualStreamModel()
+        mp = DummyModelPatcher(dm)
+        cfg = config_from_preset("seed_lock_curv")
+        self.assertFalse(cfg.uses_token_merging())
+        self.assertTrue(cfg.uses_curv_taylor())
+        patched = apply_m3_phase(mp, cfg)
+        self.assertIn(M3_PHASE_KEY, patched.wrappers["diffusion_model"])
+
+        sigmas = torch.linspace(1.0, 0.0, 21)
+        for step in range(20):
+            s = float(sigmas[step])
+            to = {
+                "wrappers": patched.wrappers,
+                "sample_sigmas": sigmas,
+                "sigmas": torch.tensor([s], dtype=torch.float32),
+                "cond_or_uncond": [0],
+            }
+            out = dm.forward([torch.zeros(2, 4), torch.zeros(2, 2)], torch.tensor([s * 1000.0]), None, transformer_options=to)
+            self.assertEqual(out[0].shape, (2, 4))
+            self.assertEqual(out[1].shape, (2, 2))
+
+        # Flat trajectory (kappa ~ 0.05 << 3.5) should skip 6-7 steps out of 20 (calls <= 14)
+        self.assertLessEqual(dm.calls, 14)
+        self.assertGreaterEqual(dm.calls, 13)
+        patched.trigger_cleanup()
+
+    def test_curvature_gate_blocks_high_curvature_and_deduplicates_multistage_sigma(self):
+        class HighCurvModel(DummyMiniMaxH3Model):
+            def __init__(self, steep: bool = True):
+                super().__init__(num_blocks=6)
+                self.calls = 0
+                self.steep = steep
+
+            def _forward(self, x, timestep, context, transformer_options={}, **kwargs):
+                self.calls += 1
+                s = float(timestep.flatten()[0].item()) / 1000.0
+                if self.steep:
+                    # Huge velocity change per sigma (kappa >> 12.0) -> gate must refuse ALL skips!
+                    angle = s * 40.0
+                    v = torch.tensor([[torch.cos(torch.tensor(angle)), torch.sin(torch.tensor(angle))]]).repeat(2, 2)
+                else:
+                    v = torch.full((2, 4), 10.0 + 0.1 * s)
+                return [v, torch.ones(2, 2)]
+
+        # 1. Steep trajectory -> curv_v2_safe refuses skips (all 20 real calls)
+        dm_steep = HighCurvModel(steep=True)
+        patched_steep = apply_m3_phase(DummyModelPatcher(dm_steep), config_from_preset("seed_lock_curv"))
+        sigmas = torch.linspace(1.0, 0.0, 21)
+        for step in range(20):
+            s = float(sigmas[step])
+            to = {
+                "wrappers": patched_steep.wrappers,
+                "sample_sigmas": sigmas,
+                "sigmas": torch.tensor([s], dtype=torch.float32),
+                "cond_or_uncond": [0],
+            }
+            dm_steep.forward([torch.zeros(2, 4), torch.zeros(2, 2)], torch.tensor([s * 1000.0]), None, transformer_options=to)
+        self.assertEqual(dm_steep.calls, 20)
+
+        # 2. Multi-stage duplicate sigma calls on flat trajectory must not corrupt history
+        dm_flat = HighCurvModel(steep=False)
+        patched_flat = apply_m3_phase(DummyModelPatcher(dm_flat), config_from_preset("seed_lock_curv"))
+        for step in range(20):
+            s = float(sigmas[step])
+            # Repeat step 5 twice with identical sigma (simulating multi-stage sampler eval)
+            repeats = 2 if step == 5 else 1
+            for _ in range(repeats):
+                to = {
+                    "wrappers": patched_flat.wrappers,
+                    "sample_sigmas": sigmas,
+                    "sigmas": torch.tensor([s], dtype=torch.float32),
+                    "cond_or_uncond": [0],
+                }
+                out = dm_flat.forward([torch.zeros(2, 4), torch.zeros(2, 2)], torch.tensor([s * 1000.0]), None, transformer_options=to)
+                self.assertTrue(torch.isfinite(out[0]).all())
+        self.assertLessEqual(dm_flat.calls, 15)
+
+    def test_curv_taylor_short_schedule_auto_disabled_and_new_presets(self):
+        dm = DummyMiniMaxH3Model(num_blocks=50)
+        mp = DummyModelPatcher(dm)
+        # Short 8-step turbo schedule must auto-disable CurvTaylorV2 (0 skips)
+        patched = apply_m3_phase(mp, config_from_preset("seed_lock_curv"))
+        sigmas8 = torch.linspace(1.0, 0.0, 9)
+        x, mod_seg, rope, layout = make_packed_inputs(t_lat=4, f_tok=16, dim=16, seed=5)
+        for step in range(8):
+            out = patched.run_step(x, torch.tensor([float(sigmas8[step]) * 1000.0]), sigmas8, float(sigmas8[step]), layout, mod_seg, rope)
+            self.assertEqual(out.shape, x.shape)
+        # All 8 steps ran through block 0 (none skipped)
+        self.assertEqual(len(dm.blocks[0].seen_seq_lens), 8)
+
+        # Node execution for both new presets
+        (out_sl,) = H3M3PhasePatch().patch(mp, preset="seed_lock_curv")
+        (out_ms,) = H3M3PhasePatch().patch(mp, preset="max_speed_curv")
+        self.assertIn(M3_PHASE_KEY, out_sl.wrappers["diffusion_model"])
+        self.assertIn(M3_PHASE_KEY, out_ms.wrappers["diffusion_model"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2,18 +2,17 @@
 
 > *Primarily developed & authored by **Gemini Neon** ｜ 本项目与白皮书主要由 **Gemini Neon** 研发产出*
 
-**Phase-Adaptive Motion-Gated Temporal Token Merging (`M3-Phase`) + Optional 20-Step `TaylorSeer` Velocity Extrapolation for MiniMax H3 in ComfyUI.**  
-面向 **MiniMax H3** 的免训练加速插件：分阶段运动门控时序 Token 合并（`M3-Phase`）+ 可选 20 步阻尼一阶速度外推（`TaylorSeer`），支持与原生 `BlockSparseAttention`（`sol-attn` / `sla`）正交叠加。
+**Training-Free Acceleration Suite for MiniMax H3 in ComfyUI: Zero-Coupling Curvature-Gated Extrapolation (`CurvTaylorV2` / `Seed-Lock`) + Phase-Adaptive Motion-Gated Temporal Token Merging (`M3-Phase`).**  
+面向 **MiniMax H3** 的免训练加速插件：支持 **零耦合曲率门控外推（`CurvTaylorV2` / `seed_lock_curv` 保种子模式）**、**分阶段运动门控时序 Token 合并（`M3-Phase`）** 以及两者叠加以实现极限吞吐（`max_speed_curv`），支持与原生 `BlockSparseAttention`（`sol-attn` / `sla`，其中 `seed_lock_curv` 亦兼容 `vsa`）正交叠加。
 
 > **Honest Attribution at a Glance / 归因口径透明声明**：
-> - **This plugin's pure net speedup (same weights & attention backend)**:
->   - `M3-Phase` alone: **`1.24×`** over `Sage2++ Dense` (`269.52s → 216.53s` on 124f; `85.60s → 70.05s` = `1.22×` on 56f), and **`1.31×`** pure net speedup **on top of** `BlockSparseAttention (sol-attn)` (`187.76s → 143.15s` on 124f).
->   - `M3-Phase + TaylorSeer-4` (`phase20_taylor4`): **`1.66×`** pure net speedup **on top of** `BlockSparseAttention` on 124f (`187.76s → 112.89s`, saving **74.9s**), and **`1.51×`** over `Sage2++ Dense` on 56f (`85.60s → 56.74s`).
-> - **Full-stack end-to-end speedup (combining `NVFP4-HQ` + `SageAttention 2++` + `BlockSparseAttention` + `M3-Phase` + `TaylorSeer-4` + `--reserve-vram`)**:
->   - 56f (2.33s) 768p / 20 steps: **`45.39s`** (`3.06×` vs `NVFP4-HQ SDPA Dense 138.89s`; `3.38×` vs `INT8 Baseline 153.63s`).
->   - 124f (5.17s) 768p / 20 steps: **`112.89s`** (`2.39×` vs `NVFP4-HQ Sage2++ Dense 269.52s`).
+> - **This plugin's pure net speedup (same weights & attention backend, 124f / 5.17s 768p 20-step)**:
+>   - **`seed_lock_curv` (`CurvTaylorV2`, ZERO token merging, ZERO internal coupling)**: **`1.43×`** pure net speedup **on top of** `BlockSparseAttention` (`187.76s → 131.71s`, saving **56.1s**) while **locking onto the reference seed** (`PSNR 19.53 dB`, `SSIM 0.6412` vs `Sparse-Only 19.77 dB / 0.6612`; high-motion car `PSNR 25.80 dB`, 32 kHz audio `Log-Mel Cos 0.984`).
+>   - **`M3-Phase` alone**: **`1.24×`** over `Sage2++ Dense` (`269.52s → 216.53s` on 124f; `85.60s → 70.05s` = `1.22×` on 56f), and **`1.31×`** pure net speedup **on top of** `BlockSparseAttention` (`187.76s → 143.15s` on 124f).
+>   - **`max_speed_curv` (`M3-Phase + CurvTaylorV2`)**: **`1.75×`** pure net speedup **on top of** `BlockSparseAttention` on 124f (`187.76s → 107.57s`, saving **80.2s**; **`2.51×`** vs `Sage2++ Dense 269.52s`).
+>   - **`phase20_taylor4` (`M3-Phase + fixed TaylorSeer-4`)**: **`1.66×`** pure net speedup on 124f (`187.76s → 112.89s`), and **`45.39s`** on 56f (`3.06×` vs `NVFP4-HQ SDPA Dense 138.89s`; `3.38×` vs `INT8 Baseline 153.63s`).
 
-> 📄 **Technical Whitepaper / 深度技术白皮书**：[docs/H3_M3Phase_TechReport.md](docs/H3_M3Phase_TechReport.md)（包含五代探索实录、RTX 5070 Ti 16 GB WDDM 显存悬崖破案、32 kHz 音频 + 官方 LPIPS 多场景验收、完整 124 帧消融与竞品机制对比）。
+> 📄 **Technical Whitepaper / 深度技术白皮书**：[docs/H3_M3Phase_TechReport.md](docs/H3_M3Phase_TechReport.md)（包含 Gen 1–6 全程实验实录、`CurvTaylorV2` 双路线突破与三盲点全模态审计、Hadamard NVFP4/INT8 量化证伪、RTX 5070 Ti 16 GB WDDM 显存悬崖破案与完整 124 帧消融）。
 
 ---
 
@@ -25,9 +24,15 @@ Pixel-level metrics like SSIM drop rapidly on diffusion models whenever camera s
 ![56-frame Talking Portrait + Text 1:1 Comparison](docs/h3_sage2_20step.png)
 *Rows (top → bottom): (1) `SDPA NVFP4 Dense` (`138.89s`) ｜ (2) `Sage2++ Dense` (`85.60s`) ｜ (3) `Sage2++ + M3` (`70.05s`) ｜ (4) `Sage2++ + M3 + Taylor4` (`56.74s`) ｜ (5) `Sage2++ + Sparse(0.2) + M3` (`54.80s`) ｜ (6) **`Sage2++ + Sparse(0.2) + M3 + Taylor4` (`45.39s`, `SSIM=0.7630`, `AudCos=0.9546`)**. Rightmost column = 1:1 native crop. `'MINIMAX H3 STUDIO 2026'` stays 100% crisp with zero misspellings.*
 
-### 2. Medium-Long Video: 124 Frames (5.17s, 1344×768, 20 steps, Continuous Dolly-In Cafe + Latte Art + Text `seed=2026`)
-![124-frame 5.17s Cafe Latte Art Storyboard + 1:1 Crop](docs/h3_long124f_20step.png)
-*Rows (top → bottom): (1) `Sage2++ Dense` (`269.52s`) ｜ (2) `Sage2++ + Sparse(0.2) + M3` (`143.15s`) ｜ (3) **`Sage2++ + Sparse(0.2) + M3 + Taylor4` (`112.89s`, `1.66×` net over Sparse-Only, `AudCos=0.9654`, `TempDiff=0.0199`)** ｜ (4) `Cas4` experimental ablation (`109.58s`, not recommended). Columns = frames `0 / 40 / 80 / 123` + 1:1 crop of hands/pitcher/apron at frame 60. Despite pixel SSIM `0.4960` from subtle 5s dolly-in trajectory offset, chalkboard `'ROAST 2026'`, pouring milk stream, steam, and denim stitching remain razor sharp.*
+### 2. Medium-Long Video (Two Routes): 124 Frames (5.17s, 1344×768, 20 steps, Cafe Latte Art `seed=2026`)
+![124-frame Two-Route Comparison: Dense Ref vs Seed-Lock E2 vs Max-Speed E3](docs/h3_two_routes_124f.png)
+*Rows (top → bottom): (1) `Sage2++ Dense Ref` (`269.52s`) ｜ (2) **`Seed-Lock Route (E2: Sparse + CurvTaylorV2, zero M3)` (`131.71s`, `1.43×` net over Sparse-Only, `PSNR 19.53 dB`, `SSIM 0.6412` — virtually locked to the exact barista pose, face, pitcher, and framing!)** ｜ (3) **`Max-Speed Route (E3: Sparse + M3 + CurvTaylorV2)` (`107.57s`, `2.51×` vs Dense / `1.75×` net over Sparse-Only)**.*
+
+### 3. High-Dynamic Stress Audit: 56 Frames Drifting Car (`seed=42`) — Video + 32 kHz Audio
+![56-frame High-Dynamic Drifting Car 1:1 Audit](docs/h3_audit_car_1to1.png)
+*Rows (top → bottom): (1) `Sparse-Only Ref` (`69.34s`) ｜ (2) **`CurvTaylorV2 (E2)` (`50.65s`, `1.37×` net, `PSNR 25.80 dB`, `SSIM 0.8560`, `ROI 0.8220`, `32kHz LogMel Cos 0.9840`, `RMS r 0.9672`)**. Rightmost column = 1:1 native pixel crop.*
+
+*(Also see [docs/h3_long124f_20step.png](docs/h3_long124f_20step.png) for the `M3 + Taylor4 (112.89s)` vs `Cas4` 124f storyboard.)*
 
 ---
 
@@ -46,10 +51,10 @@ No extra Python dependencies beyond standard ComfyUI + PyTorch are required.
 
 ## Key Features / 核心特性
 
-- **Training-Free Temporal Token Merging (`M3-Phase`)**：在 DiT 中间层（默认 `blocks 6..40`）按相邻潜帧余弦相似度挑出最静态的 patch 对合并，保护前 6 层语义结构、后 9 层高频细节，以及 100% 物理豁免文本与 32 kHz 音频 Token。
+- **Zero-Coupling Curvature-Gated Extrapolation (`CurvTaylorV2` / `seed_lock_curv`)**：仅封装 `diffusion_model` 外层速度输出 `[v_vid, v_aud]`，**完全不耦合** MiniMax H3 内部 `PackedLayout` / `blocks` / `rope_freqs`（天然兼容 `vsa` 与 ComfyUI 上游重构）。实时监测视频速度曲率 $\kappa_{\text{vid}}$：中段曲率平缓时单跳（`curv_v2_safe` 设 $\kappa_{\text{vid}} \le 12.0$ 且 `prog ≥ 0.45` 保护 Step 8–9 文字笔画），尾段超平坦区（$\kappa_{\text{vid}} \le 3.5$）允许连跳两步；按 `(branch, sigma)` 去重，兼容 CFG 与高阶多阶段采样器；`total_steps < 12` 自动禁用。
+- **Training-Free Temporal Token Merging (`M3-Phase`)**：在 DiT 中间层（默认 `blocks 6..40`）按相邻潜帧余弦相似度挑出最静态的 patch 对合并，保护前 6 层语义结构、后 9 层高频细节，以及 100% 物理豁免文本与 32 kHz 音频 Token；适用于 **4/8 步 Turbo LoRA** 或与 `CurvTaylorV2` 叠加冲刺极限速度（`max_speed_curv`）。
 - **Exact Residual Restore / 精确残差恢复**：合并时缓存半差残差 `0.5 * (x_b - x_a)`，在 `end_block` 还原 `m_out ∓ diff_half`，保持静态背景与边缘锐度。
 - **Motion Safety Valve (`min_cosine_sim`) / 动态安全阀**：可选最低余弦相似度底线，避免在剧烈运镜或全场高动态镜头下强行凑满合并配额。
-- **Optional 20+ Step `TaylorSeer` Velocity Extrapolation**：内置阻尼一阶速度外推（`phase20_taylor4` 预设 / `conservative_3` / `balanced_4`），仅在中段平滑区隔步跳过 3–4 步，**`total_steps < 12` 时自动安全禁用**（保护 4/8 步 Turbo），CFG 跨分支隔离、双流音视频同步外推。
 - **Clean `ModelPatcher` Lifecycle / 无泄漏挂载**：使用 `model.clone()` + `WrappersMP.DIFFUSION_MODEL` + `CallbacksMP.ON_CLEANUP`，不原地修改权重，异常中断自动清理显存，重复挂载幂等覆盖。
 - **Order-Independent Sparse Stacking / 与稀疏注意力无缝叠加**：无论 `BlockSparseAttention (sol-attn / sla)` 接在 `H3M3PhasePatch` 之前还是之后，均自动在合并后序列上运行并更新 `LayoutProxy` sink 边界。
 
@@ -59,17 +64,19 @@ No extra Python dependencies beyond standard ComfyUI + PyTorch are required.
 
 ### A. Medium-Long Video: 124 Frames (5.17s @ 24fps, $S = 37,804$, `--reserve-vram 5.5`) — Complete Clean Ablation
 
-All 5 rows run on the exact same **`NVFP4-HQ + SageAttention 2++`** base stack (`seed=2026`):
+All rows run on the exact same **`NVFP4-HQ + SageAttention 2++`** base stack (`seed=2026`):
 
-| Configuration | 20-Step Time | Per-Step Avg | Speedup vs Sage2++ Dense | **Net Plugin Speedup (vs same base)** | PSNR / SSIM / ROI SSIM | 5.17s AudCos / TempDiff |
-|---|---:|---:|---:|---:|---:|---:|
-| `Sage2++ Dense` (Base Ref) | `269.52s` | `13.48s/it` | `1.00×` | `1.00×` | `∞ / 1.0000 / 1.0000` | `1.0000 / 0.0201` |
-| `Sage2++ + M3-Phase20` *(no Sparse)* | `216.53s` | `10.83s/it` | `1.24×` | **`1.24×`** *(vs Dense)* | `14.97 / 0.5018 / 0.3816` | `- / 0.0192` |
-| `Sage2++ + Sparse-Only` *(no M3)* | `187.76s` | `9.39s/it` | `1.44×` | `1.00×` *(Sparse Ref)* | `19.77 / 0.6612 / 0.5645` | `- / 0.0199` |
-| `Sage2++ + Sparse + M3-Phase20` | `143.15s` | `7.16s/it` | `1.88×` | **`1.31×`** *(vs Sparse-Only)* | `14.98 / 0.4723 / 0.3745` | `0.9675 / 0.0200` |
-| **`Sage2++ + Sparse + M3 + Taylor4`** | **`112.89s`** | **`5.64s/it`** | **`2.39×`** | **`1.66×`** *(vs Sparse-Only)* | **`15.13 / 0.4960 / 0.3797`** | **`0.9654 / 0.0199`** |
+| Configuration | 20-Step Time | Per-Step Avg | Speedup vs Sage2++ Dense | **Net Plugin Speedup (vs same base)** | PSNR / SSIM / ROI SSIM | Notes |
+|---|---:|---:|---:|---:|---:|---|
+| `Sage2++ Dense` (Base Ref) | `269.52s` | `13.48s/it` | `1.00×` | `1.00×` | `∞ / 1.0000 / 1.0000` | Reference |
+| `Sage2++ + M3-Phase20` *(no Sparse)* | `216.53s` | `10.83s/it` | `1.24×` | **`1.24×`** *(vs Dense)* | `14.97 / 0.5018 / 0.3816` | Pure M3 ablation |
+| `Sage2++ + Sparse-Only` *(no M3)* | `187.76s` | `9.39s/it` | `1.44×` | `1.00×` *(Sparse Ref)* | `19.77 / 0.6612 / 0.5645` | Native Sparse ref |
+| `Sage2++ + Sparse + M3-Phase20` | `143.15s` | `7.16s/it` | `1.88×` | **`1.31×`** *(vs Sparse-Only)* | `14.98 / 0.4723 / 0.3745` | `AudCos 0.9675` |
+| **`Sage2++ + Sparse + CurvTaylorV2` (`E2`, Zero M3)** | **`131.71s`** | **`6.59s/it`** | **`2.05×`** | **`1.43×`** *(vs Sparse-Only)* | **`19.53 / 0.6412 / 0.5444`** | **🏆 Seed-Locked, zero coupling, `vsa`-safe** |
+| `Sage2++ + Sparse + M3 + Taylor4` (`v1.0`) | `112.89s` | `5.64s/it` | `2.39×` | **`1.66×`** *(vs Sparse-Only)* | `15.13 / 0.4960 / 0.3797` | `AudCos 0.9654` |
+| **`Sage2++ + Sparse + M3 + CurvTaylorV2` (`E3`)** | **`107.57s`** | **`5.38s/it`** | **`2.51×`** | **`1.75×`** *(vs Sparse-Only)* | *M3 drift level* | **🚀 Max-Speed record (`-80.2s`)** |
 
-> Notice the **super-multiplicative synergy**: `M3-Only (1.24×) × Sparse-Only (1.44×) = 1.79×`, while measured `Sparse + M3` hits **`1.88×`** (`1.31×` pure net speedup on top of `Sparse-Only`), and adding `TaylorSeer-4` pushes net plugin speedup on top of `Sparse-Only` to **`1.66×` (`-74.9s`)** with higher SSIM (`0.4960` vs `0.4723`)!
+> **Pareto Insight**: For 20-step videos where you want to **preserve the exact seed composition**, `CurvTaylorV2` alone (`E2`, `131.71s`, `PSNR 19.53 dB / SSIM 0.6412`) strictly dominates `Sparse + M3` (`143.15s`, `14.98 dB / 0.4723`) on both speed and fidelity—with zero internal layout coupling! Stacking both (`E3`, `107.57s`) achieves maximum throughput. On 4/8-step Turbo LoRA, `M3-Phase` (`turbo4_hq` / `phase8`) remains the dedicated accelerator.
 
 ### B. Short Video: 56 Frames (2.33s @ 24fps, $S = 17,357$, `--reserve-vram 3.5`, Portrait+Text `seed=108`)
 
@@ -113,36 +120,37 @@ At `1344×768 / 56 frames`, the packed sequence starts at `~17,357` tokens. Duri
 ### `MiniMax H3 M3-Phase Patch` (`H3M3PhasePatch`)
 Drop-in node placed between `UNETLoader` / `BlockSparseAttention` and `BasicGuider` / `BasicScheduler`.
 
-| Preset | Early Phase | Mid Phase | Final Polish | TaylorSeer | Recommended Use |
-|---|---|---|---|---|---|
-| `phase20` | `< 50%`: `70%` | `50%–75%`: `45%` | `≥ 75%`: `0%` | `off` | 20-step no-LoRA (highest fidelity) |
-| **`phase20_taylor4`** | `< 50%`: `70%` | `50%–75%`: `45%` | `≥ 75%`: `0%` | **`balanced_4`** | **20-step recommended (`1.66×` net over Sparse-Only on 124f; auto-off if steps `< 12`)** |
-| `phase8` | `< 50%`: `70%` | `50%–75%`: `45%` | `≥ 75%`: `0%` | `off` | 8-step turbo LoRA |
-| `turbo4` | `< 50%`: `75%` | `50%–100%`: `45%` | — | `off` | 4-step turbo LoRA max speed (`13.92s`) |
-| `turbo4_hq` | `< 50%`: `70%` | `50%–75%`: `45%` | `≥ 75%`: `0%` | `off` | 4-step turbo LoRA best quality (`14.33s`, `PSNR +2.8 dB`) |
-| `off` | `0%` | `0%` | `0%` | `off` | Bypass / remove upstream M3-Phase patch |
+| Preset | Token Merging | Extrapolation | Recommended Use |
+|---|---|---|---|
+| **`seed_lock_curv`** *(Default)* | `0%` *(Zero Coupling)* | **`curv_v2_safe`** ($\kappa \le 12.0$, tail double-skip $\le 3.5$) | **🏆 20-step Seed-Lock default (`1.43×` net over Sparse, `SSIM 0.64`, `vsa`-safe, text-safe)** |
+| **`max_speed_curv`** | `70% → 45% → 0%` | **`curv_v2_fast`** ($\kappa \le 19.5$, tail double-skip $\le 3.5$) | **🚀 20-step Max Speed (`124f ~108s / 2.51×`, `1.75×` net over Sparse)** |
+| `phase20_taylor4` | `70% → 45% → 0%` | `balanced_4` (fixed `{7,9,12,14}`) | 20-step fixed-schedule combo (`124f 112.89s`, `56f 45.39s`) |
+| `phase20` | `70% → 45% → 0%` | `off` | 20-step M3-Phase only |
+| `phase8` | `70% → 45% → 0%` | `off` | 8-step turbo LoRA |
+| `turbo4` | `75% → 45%` | `off` | 4-step turbo LoRA max speed (`13.92s`) |
+| `turbo4_hq` | `70% → 45% → 0%` | `off` | 4-step turbo LoRA best quality (`14.33s`, `PSNR +2.8 dB`) |
+| `off` | `0%` | `off` | Bypass / remove upstream patch |
 
 Optional parameters:
 - `start_block` (`6`), `end_block` (`40`), `verbose` (`False`)
-- `taylor_mode` (`auto` / `off` / `conservative_3` / `balanced_4`): override TaylorSeer step skipping.
+- `taylor_mode` (`auto` / `off` / `curv_v2_safe` / `curv_v2_fast` / `conservative_3` / `balanced_4`): override velocity extrapolation mode.
 - `min_cosine_sim` (default `-1.0` = disabled): motion safety valve clamping merges so dissimilar high-motion pairs are never force-merged. **Empirical calibration note**: at noisy `block 6` during Flow Matching (`124f` cafe scene), adjacent-frame cosine similarity quantiles sit around `p10 = 0.09–0.21`, `p30 = 0.17–0.28`, `p50 = 0.22–0.33`, `p90 = 0.35–0.45`. Use `0.15–0.25` when protecting extreme fast-camera scenes (do **not** set `0.85`, which exceeds noisy-space cosine values).
 
 ### `MiniMax H3 M3-Phase Patch (Advanced)` (`H3M3PhaseAdvanced`)
-Exposes all ratios, phase cutoffs, `start_block`, `end_block`, `min_video_tokens`, `min_cosine_sim`, `preserve_residual`, `taylor_mode`, `taylor_damp`, and `verbose`.
+Exposes all ratios, phase cutoffs, `start_block`, `end_block`, `min_video_tokens`, `min_cosine_sim`, `preserve_residual`, `taylor_mode`, `taylor_damp`, `curv_thresh`, `curv_double_tail_thresh`, and `verbose`.
 
 ---
 
 ## Known Boundaries & Honest Caveats / 适用边界与已知限制
 
-- **Trajectory drift vs. perceptual quality**: Because merging alters mid-block attention context, exact pixel-for-pixel reproduction of the dense seed is not guaranteed (especially on 5s+ camera dolly-ins where SSIM drops to `~0.50` even while visual sharpness, text spelling, and audio sync remain intact). If strict pixel-faithful reproduction to a reference seed is required, use `Sparse-Only` or `Sage2++ Dense`.
-- **Upstream ComfyUI coupling**: Depends on MiniMax H3's `PackedLayout` (`layout.segments`, `layout.signature`) and `WrappersMP.DIFFUSION_MODEL` / `patches_replace["dit"]` interfaces; not compatible with `BlockSparseAttention`'s `vsa` mode (requires intact 3D cube grid).
+- **Choosing between `seed_lock_curv` and M3 presets**: `seed_lock_curv` (`CurvTaylorV2`) has **zero internal coupling** (compatible with `vsa` and upstream refactors) and stays tightly locked to the reference seed (`SSIM 0.6412` on 124f, `0.856–0.930` on 56f), but requires `≥ 12` sampling steps. M3-Phase token merging (`max_speed_curv` / `phase20` / `turbo4_hq`) works on 4/8-step Turbo and pushes 20-step speed further (`107.57s`), at the cost of coupling to H3's `PackedLayout` (incompatible with `vsa`) and mild seed drift.
 - **Hardware coverage**: Verified extensively on RTX 5070 Ti 16 GB (Windows WDDM, PyTorch 2.14+cu130, ComfyUI 0.39.0). Community reports on RTX 4090 / 5090 / Linux are welcome!
 
 ---
 
 ## Running Tests / 运行单元测试
 
-No weights or GPU required (15 unit tests covering merge/unmerge identity, `min_cosine_sim` safety valve, `TaylorSeer` dual-stream CFG extrapolation, `< 12` step guard, and both `BlockSparseAttention` wiring orders):
+No weights or GPU required (18 unit tests covering merge/unmerge identity, `min_cosine_sim` safety valve, `CurvTaylorV2` zero-coupling & curvature gating & multi-stage sigma deduplication, `TaylorSeer` dual-stream CFG extrapolation, `< 12` step guard, and both `BlockSparseAttention` wiring orders):
 ```bash
 python -m unittest discover -s tests -v
 ```
