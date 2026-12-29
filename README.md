@@ -5,7 +5,7 @@
 **Phase-Adaptive Motion-Gated Temporal Token Merging (`M3-Phase`) for MiniMax H3 in ComfyUI.**  
 面向 **MiniMax H3** 的分阶段运动门控时序 Token 合并加速插件（零训练、即插即用、支持与 `BlockSparseAttention` 叠加）。
 
-> 📄 **Technical Whitepaper / 深度技术白皮书**：[docs/H3_M3Phase_TechReport.md](docs/H3_M3Phase_TechReport.md)（包含四代探索实录、RTX 5070 Ti 16 GB WDDM 显存悬崖破案、32 kHz 音频 + 官方 LPIPS 多场景验收、竞品对比矩阵与 `v2` 工程蓝图）。
+> 📄 **Technical Whitepaper / 深度技术白皮书**：[docs/H3_M3Phase_TechReport.md](docs/H3_M3Phase_TechReport.md)（包含五代探索实录、RTX 5070 Ti 16 GB WDDM 显存悬崖破案、32 kHz 音频 + 官方 LPIPS 多场景验收、**Gen 5 `SageAttention 2++` + `TaylorSeer-4` `45.39s` (`3.38×`) 与 5.17s / 124 帧中长视频实测**、竞品对比矩阵与 `v2` 工程校准）。
 
 ![MiniMax H3 Speedup vs Quality Pareto & WDDM Cliff](docs/h3_speed_quality_pareto.png)
 
@@ -34,26 +34,41 @@ No extra Python dependencies beyond standard ComfyUI + PyTorch are required.
 
 ---
 
-## Verified Benchmark (RTX 5070 Ti 16GB, 1344×768 / 56f / 20 steps, No LoRA)
+## Verified Benchmark (RTX 5070 Ti 16GB, 1344×768 / 20 steps, No LoRA)
 
-| Configuration | 20-Step Time | Per-Step / Mid-Step | Speedup vs INT8 | LatentCos | PSNR | SSIM |
-|---|---:|---:|---:|---:|---:|---:|
-| INT8-ConvRot Dense Baseline (`19.53 GB`) | `153.63s` | `7.68s/it` | `1.00×` | `1.0000` | `∞` | `1.0000` |
-| INT8-ConvRot + Sparse + M3-Phase20 | `76.47s` | `3.82s/it` | `2.01×` | `0.9081` | `17.21 dB` | `0.6783` |
-| NVFP4-HQ Dense (`13.60 GiB`) | `149.07s` | `7.45s/it` | `1.03×` | Ref (NVFP4) | Ref | Ref |
-| NVFP4-HQ + M3-Phase20 (no Sparse) | `117.57s` | `5.88s/it` | `1.31×` | `0.9383` | `18.86 dB` | `0.7489` |
-| **NVFP4-HQ + Sparse + M3-Phase20 (`--reserve-vram 3.5`)** | **`65.4s`** (`69.35s` cold) | **`2.29s/it` mid** | **`2.35×`** | **`0.9458`** | **`19.39 dB`** | **`0.7554`** |
+### Short Video: 56 Frames (2.33s @ 24fps, $S = 17,357$)
+
+| Configuration | 20-Step Time | Per-Step / Mid-Step | Speedup vs INT8 | PSNR / SSIM | Notes |
+|---|---:|---:|---:|---:|---|
+| INT8-ConvRot Dense Baseline (`19.53 GB`) | `153.63s` | `7.68s/it` | `1.00×` | Ref (INT8) | PCIe streaming |
+| INT8-ConvRot + Sparse + M3-Phase20 | `76.47s` | `3.82s/it` | `2.01×` | `17.21 dB / 0.6783` | `LatentCos 0.9081` |
+| NVFP4-HQ Dense (`13.60 GiB`, SDPA) | `138.89s–149.07s` | `6.95–7.45s/it` | `1.03×–1.11×` | Ref (NVFP4) | Portrait / Car |
+| NVFP4-HQ + M3-Phase20 (no Sparse) | `117.57s` | `5.88s/it` | `1.31×` | `18.86 dB / 0.7489` | Standalone M3 |
+| NVFP4-HQ + Sparse + M3-Phase20 (`--reserve-vram 3.5`) | `61.67s–65.4s` | `2.18–2.29s/it` mid | `2.35×` | `19.39 dB / 0.7554` | SDPA first 5 steps |
+| NVFP4-HQ + **Sage2++** + Sparse + M3-Phase20 | `54.80s` | `2.74s/it` avg | `2.80×` | `16.46 dB / 0.7622` | `AudCos 0.9555` |
+| **NVFP4-HQ + Sage2++ + Sparse + M3-Phase20 + TaylorSeer-4** | **`45.39s`** | **`2.27s/it` avg** | **`3.38×`** (`3.06×` vs NVFP4) | **`16.46 dB / 0.7630`** | **Zero text typos, `AudCos 0.9546`** |
+
+### Medium-Long Video: 124 Frames (5.17s @ 24fps, $S = 37,804$, `--reserve-vram 5.5`)
+
+| Configuration | 20-Step Time | Per-Step Avg | Speedup vs Sage2++ Dense | PeakAlloc | SSIM / AudCos / TempDiff |
+|---|---:|---:|---:|---:|---|
+| NVFP4-HQ + Sage2++ Dense (Ref) | `269.52s` | `13.48s/it` | `1.00×` | `5.06 GB` | `1.0000 / 1.0000 / 0.0201` |
+| NVFP4-HQ + Sage2++ + Sparse + M3-Phase20 | `143.15s` | `7.16s/it` | `1.88×` | `5.09 GB` | `0.4723 / 0.9675 / 0.0200` |
+| **NVFP4-HQ + Sage2++ + Sparse + M3-Phase20 + TaylorSeer-4** | **`112.89s`** | **`5.64s/it`** | **`2.39×`** | **`5.10 GB`** | **`0.4960 / 0.9654 / 0.0199`** |
 
 ---
 
 ## Critical RTX 5070 Ti / 16GB Windows Tips / 16GB 显存必看调优
 
-### 1. Always Launch ComfyUI with `--reserve-vram 3.5` for NVFP4-HQ + Sparse
-On 16GB Windows GPUs (WDDM), `MiniMax-H3_Ref2VA-NVFP4-HQ.safetensors` (`~14.44 GB` resident) + `sol-attn` scratch buffers exceeds physical VRAM by ~0.5–1 GB without headroom, triggering **WDDM shared memory paging** (`16.8 GB`) and degrading 20-step speed from **`65.4s`** down to **`168s–324s`**!
+### 1. Always Launch ComfyUI with `--use-sage-attention --reserve-vram 3.5` (or `5.5` for 5s+ videos)
+On 16GB Windows GPUs (WDDM), `MiniMax-H3_Ref2VA-NVFP4-HQ.safetensors` (`~14.44 GB` resident) + `sol-attn` scratch buffers exceeds physical VRAM by ~0.5–1 GB without headroom, triggering **WDDM shared memory paging** (`16.8 GB`) and degrading 20-step speed from **`65.4s`** down to **`168s–324s`**! Adding `--use-sage-attention` (`SageAttention 2++ 2.2.0`) further accelerates the first 5 dense steps (`4.95s → 3.01s/it`) without breaking text spelling (keep `sol-attn start_percent = 0.20`).
 
-Use `--reserve-vram 3.5` when launching ComfyUI:
 ```bat
-.\python_embeded\python.exe -s ComfyUI\main.py --windows-standalone-build --reserve-vram 3.5
+:: 56-frame (2.33s) 768p
+.\python_embeded\python.exe -s ComfyUI\main.py --windows-standalone-build --use-sage-attention --reserve-vram 3.5
+
+:: 124-frame (5.17s) 768p (PeakAlloc ~5.1 GB)
+.\python_embeded\python.exe -s ComfyUI\main.py --windows-standalone-build --use-sage-attention --reserve-vram 5.5
 ```
 
 ### 2. Set `BlockSparseAttention.min_tokens = 8192` When Stacking
