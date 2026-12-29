@@ -1,0 +1,240 @@
+"""ComfyUI nodes for MiniMax H3 M3-Phase temporal token merging."""
+from __future__ import annotations
+
+from .m3_phase import M3PhaseConfig, apply_m3_phase, config_from_preset
+
+PRESET_CHOICES = ["phase20", "phase8", "turbo4", "turbo4_hq", "off"]
+
+
+class H3M3PhasePatch:
+    """Drop-in M3-Phase accelerator node for MiniMax H3 models."""
+
+    CATEGORY = "model/patch/minimax"
+    RETURN_TYPES = ("MODEL",)
+    RETURN_NAMES = ("model",)
+    FUNCTION = "patch"
+    DESCRIPTION = (
+        "Applies Phase-Adaptive Motion-Gated Temporal Token Merging (M3-Phase) to MiniMax H3 DiT models. "
+        "Protects head/tail transformer blocks and uses exact residual restore to preserve motion edges. "
+        "Stacks cleanly with BlockSparseAttention (sol-attn; set min_tokens=8192 for 768p 56f). "
+        "On 16GB Windows GPUs with NVFP4-HQ, launch ComfyUI with --reserve-vram 3.5."
+    )
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL", {"tooltip": "MiniMax H3 model to patch."}),
+                "preset": (
+                    PRESET_CHOICES,
+                    {
+                        "default": "phase20",
+                        "tooltip": (
+                            "phase20: 20-step no-LoRA (70% -> 45% -> 0% final polish); "
+                            "phase8: 8-step turbo LoRA (70% -> 45% -> 0% polish); "
+                            "turbo4: 4-step turbo LoRA (75% -> 45%); "
+                            "turbo4_hq: 4-step turbo with full-token final step (70% -> 45% -> 0%); "
+                            "off: bypass / remove upstream M3-Phase patch."
+                        ),
+                    },
+                ),
+            },
+            "optional": {
+                "start_block": (
+                    "INT",
+                    {
+                        "default": 6,
+                        "min": 0,
+                        "max": 49,
+                        "step": 1,
+                        "tooltip": "First transformer block where tokens are merged (blocks 0..start_block-1 stay dense).",
+                    },
+                ),
+                "end_block": (
+                    "INT",
+                    {
+                        "default": 40,
+                        "min": 0,
+                        "max": 49,
+                        "step": 1,
+                        "tooltip": "Last transformer block where tokens stay merged (unmerged right after; tail blocks stay dense).",
+                    },
+                ),
+                "verbose": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Log per-step merged token counts to the ComfyUI console.",
+                    },
+                ),
+            },
+        }
+
+    def patch(self, model, preset="phase20", start_block=6, end_block=40, verbose=False):
+        cfg = config_from_preset(
+            preset,
+            start_block=start_block,
+            end_block=end_block,
+            verbose=verbose,
+        )
+        return (apply_m3_phase(model, cfg),)
+
+
+class H3M3PhaseAdvanced:
+    """Fine-grained M3-Phase node exposing all merge ratios, phase cutoffs, and block bounds."""
+
+    CATEGORY = "model/patch/minimax"
+    RETURN_TYPES = ("MODEL",)
+    RETURN_NAMES = ("model",)
+    FUNCTION = "patch"
+    DESCRIPTION = (
+        "Advanced M3-Phase controls for MiniMax H3: customize early/mid/late merge ratios, "
+        "normalized step phase cutoffs, protected head/tail blocks, min_video_tokens, and residual restore."
+    )
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL", {"tooltip": "MiniMax H3 model to patch."}),
+                "enabled": ("BOOLEAN", {"default": True, "tooltip": "Toggle M3-Phase on or off."}),
+                "early_ratio": (
+                    "FLOAT",
+                    {
+                        "default": 0.70,
+                        "min": 0.0,
+                        "max": 0.95,
+                        "step": 0.05,
+                        "tooltip": "Fraction of adjacent-frame patch pairs merged during the early denoising phase.",
+                    },
+                ),
+                "mid_ratio": (
+                    "FLOAT",
+                    {
+                        "default": 0.45,
+                        "min": 0.0,
+                        "max": 0.95,
+                        "step": 0.05,
+                        "tooltip": "Fraction of adjacent-frame patch pairs merged during the mid denoising phase.",
+                    },
+                ),
+                "late_ratio": (
+                    "FLOAT",
+                    {
+                        "default": 0.0,
+                        "min": 0.0,
+                        "max": 0.95,
+                        "step": 0.05,
+                        "tooltip": "Fraction merged during the final polish phase (0.0 = 100% full tokens).",
+                    },
+                ),
+                "early_end_percent": (
+                    "FLOAT",
+                    {
+                        "default": 0.50,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Normalized step cutoff switching early_ratio -> mid_ratio (0.50 = first 50% of steps).",
+                    },
+                ),
+                "mid_end_percent": (
+                    "FLOAT",
+                    {
+                        "default": 0.75,
+                        "min": 0.0,
+                        "max": 1.0,
+                        "step": 0.05,
+                        "tooltip": "Normalized step cutoff switching mid_ratio -> late_ratio (0.75 = next 25% of steps).",
+                    },
+                ),
+                "start_block": (
+                    "INT",
+                    {
+                        "default": 6,
+                        "min": 0,
+                        "max": 49,
+                        "step": 1,
+                        "tooltip": "First transformer block where tokens are merged.",
+                    },
+                ),
+                "end_block": (
+                    "INT",
+                    {
+                        "default": 40,
+                        "min": 0,
+                        "max": 49,
+                        "step": 1,
+                        "tooltip": "Last transformer block where tokens remain merged.",
+                    },
+                ),
+            },
+            "optional": {
+                "min_video_tokens": (
+                    "INT",
+                    {
+                        "default": 2048,
+                        "min": 0,
+                        "max": 131072,
+                        "step": 256,
+                        "tooltip": "Skip token merging when the video segment has fewer tokens than this threshold.",
+                    },
+                ),
+                "preserve_residual": (
+                    "BOOLEAN",
+                    {
+                        "default": True,
+                        "tooltip": "Restore exact half-difference residual 0.5*(x_b - x_a) upon unmerging (strongly recommended).",
+                    },
+                ),
+                "verbose": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "Log per-step merged token counts to the ComfyUI console.",
+                    },
+                ),
+            },
+        }
+
+    def patch(
+        self,
+        model,
+        enabled=True,
+        early_ratio=0.70,
+        mid_ratio=0.45,
+        late_ratio=0.0,
+        early_end_percent=0.50,
+        mid_end_percent=0.75,
+        start_block=6,
+        end_block=40,
+        min_video_tokens=2048,
+        preserve_residual=True,
+        verbose=False,
+    ):
+        cfg = M3PhaseConfig(
+            preset="custom",
+            start_block=start_block,
+            end_block=end_block,
+            early_ratio=early_ratio,
+            mid_ratio=mid_ratio,
+            late_ratio=late_ratio,
+            early_end=early_end_percent,
+            mid_end=mid_end_percent,
+            min_video_tokens=min_video_tokens,
+            preserve_residual=preserve_residual,
+            enabled=enabled,
+            verbose=verbose,
+        )
+        return (apply_m3_phase(model, cfg),)
+
+
+NODE_CLASS_MAPPINGS = {
+    "H3M3PhasePatch": H3M3PhasePatch,
+    "H3M3PhaseAdvanced": H3M3PhaseAdvanced,
+}
+
+NODE_DISPLAY_NAME_MAPPINGS = {
+    "H3M3PhasePatch": "MiniMax H3 M3-Phase Patch",
+    "H3M3PhaseAdvanced": "MiniMax H3 M3-Phase Patch (Advanced)",
+}
