@@ -256,7 +256,7 @@
 
 | 方法 / 项目 | 论文 / 仓库来源 | 核心加速轴 | 运动 / 显著性 / 人脸保护 | 残差保真还原 | H3 音视频联合流兼容 | 4 步 Turbo vs 20 步兼容 | 叠加 `sol-attn` + NVFP4 | 零训练 |
 | :--- | :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`M3-Phase` (Ours)** | 本白皮书 (`v1` 实测 + `v2` 原型) | **时序轴**（相邻潜帧静态 Patch 对） | **运动门控**（高余弦静态背景优先，运动主体自动豁免；表 2B 实测静态人像与文字牌亦保持 1:1 清晰） | **是**（精确半差值 `±0.5(x_b-x_a)` 透传） | **原生隔离兼容**（音频/文本 100% 物理豁免；实测 32kHz 口播 `Log-Mel Cos=0.948`, `RMS 包络 r=0.916`） | **双通**（4 步 NVFP4 `2.17–2.24×` / 20 步 `2.25–2.35×`） | **完美正交**（且反向缓解 16GB 显存压力） | **是** |
+| **`M3-Phase` (Ours)** | 本白皮书 (`v1` + `Gen 5` 实测) | **时序轴**（相邻潜帧静态 Patch 对） | **运动门控**（高余弦静态背景优先，运动主体自动豁免；表 2B/2D 实测静态人像、文字牌 `'MINIMAX H3 STUDIO 2026'` 与 5.17s 咖啡馆拉花 `'ROAST 2026'` 均保持 1:1 清晰） | **是**（精确半差值 `±0.5(x_b-x_a)` 透传） | **原生隔离兼容**（音频/文本 100% 物理豁免；实测 32kHz 口播 `Log-Mel Cos=0.948–0.965`, `RMS r=0.913–0.941`） | **双通 + 长视频正扩展**（单开 `1.24–1.34×`；全栈 56f `3.06×–3.38×` / `45.39s`；124f `2.39×` vs Sage2++ / `112.89s`） | **完美正交**（可同时叠 `NVFP4-HQ` + `Sol-Attn` + `Sage2++` + `TaylorSeer-4`） | **是** |
 | **`ComfyUI-H3-Hourglass`** | [alisson-anjos/ComfyUI-H3-Hourglass](https://github.com/alisson-anjos/ComfyUI-H3-Hourglass) *(受 HDiT [arXiv:2401.11605](https://arxiv.org/abs/2401.11605) 启发)* | **空间轴**（中层 `2×2` 空间网格合并 + 均值 RoPE） | **内置 22 KB 线性人脸探针 `face_probe.safetensors`**（读 Block 28 保持小人脸全分辨率）；但快运动/小字易略软 | 否（双线性/空间上采样还原，要求宽高整除 64） | **原生兼容**（H3 专用，过渡层保留文本/音频全上下文） | **双通**（在 RTX 5090 2K 下约 `1.70–1.85×`） | **可叠加**（可与 Sparse / Turbo LoRA 联用） | **否/微探针**（主干零训，人脸探针预训练） |
 | **`ToMe` / `ToMeSD`** | Bolya et al., ICLR 2023 [arXiv:2210.09461](https://arxiv.org/abs/2210.09461); CVPR 2023W [arXiv:2303.17604](https://arxiv.org/abs/2303.17604) / [GitHub](https://github.com/dbolya/tomesd) | **空间轴**（单帧内二分软匹配 BSM） | 无（纯余弦贪心匹配，无时间/运动感知） | 否（直接复制均值回填 unmerge） | **差**（直接套用会混并音视频 Token 并破坏跨帧一致性） | 图像为主；直接迁移视频易帧间闪烁 | 理论可叠，但全局匹配排序开销大 | **是** |
 | **`VidToMe`** | Li et al., CVPR 2024 [arXiv:2312.10656](https://arxiv.org/abs/2312.10656) / [VISION-SJTU/VidToMe](https://github.com/VISION-SJTU/VidToMe) | **跨帧自注意力**（块内局部 + 块间全局 Token 合并） | 依赖跨帧注意力对齐以提升零样本视频编辑一致性，无前景/运动豁免门 | 否（均值合并回填） | **弱**（面向 2D T2I U-Net 视频编辑，非 3D 音视频单流 DiT） | 面向多步 DDIM 反演/编辑，不适配 4 步 Turbo | 未针对 DiT `sol-attn` 块布局设计 | **是** |
@@ -264,11 +264,31 @@
 | **`ToMA`** | Lu et al., [arXiv:2509.10918](https://arxiv.org/abs/2509.10918) / [WenboLuu/ToMA](https://github.com/WenboLuu/ToMA) | **空间轴 GPU 友好矩阵化合并**（次模优化替代排序） | 注意力引导合并矩阵 | 线性矩阵反投影 | 面向图像 DiT（SDXL / FLUX），需定制音频段保护 | 双通，工程吞吐转化率极高 | 高度契合 Tensor Core 流水线 | **是** |
 | **`TAPE`** | Li et al., [arXiv:2605.17837](https://arxiv.org/abs/2605.17837) | **时空剪枝**（视频 Token Pruning + 跨层重选） | **时序平滑**对齐相邻帧重要性 + **时间步预算调度**（早激进、晚保守，与 M3-Phase 异曲同工） | **否**（直接剪枝丢弃，靠跨层重选补救） | 面向纯视频 DiT（HunyuanVideo / Wan2.1），需加音频豁免 | 20–50 步有效；剪枝在 4 步 Turbo 下容错低于残差合并 | 可与稀疏/量化叠加 | **是** |
 | **`PARE`** | Wang et al., NeurIPS [arXiv:2605.27336](https://arxiv.org/abs/2605.27336) | **宽度（头剪枝）+ 深度（内容自适应块路由）** | 区分空间头与时间头，优先保护运动相关时间注意力头 | 跳跃路由 | 面向纯视频 Wan2.1-14B，重训成本高 | 需渐进式蒸馏与路由器训练 | 权重结构改变，难即插即用 | **否**（需训练） |
-| **`TeaCache` / `FBCache`** | Liu et al., [arXiv:2411.19108](https://arxiv.org/abs/2411.19108) / [ali-vilab/TeaCache](https://github.com/ali-vilab/TeaCache); Comfy-WaveSpeed FBCache | **去噪步间缓存**（根据时间步调制/首块残差跳过整步或后续全层） | 无空间/运动粒度区分（全图一刀切复用） | 整步残差复用 | 需为音视频分别设阈值，否则音频易出现重影或断字 | **20–50 步强（`1.5–4×`）；4 步 Turbo 基本失效/崩坏**（与我们 M2 实测完全一致！） | **正交**（步间跳过 × 单步内压缩可乘性叠加） | **是** |
+| **`TeaCache` / `FBCache` / `TaylorSeer`** | Liu et al., [arXiv:2411.19108](https://arxiv.org/abs/2411.19108); TaylorSeer 步间外推 | **去噪步间缓存 / 泰勒外推**（0 阶残差复用或一阶/高阶速度外推跳过平滑步） | 无空间/运动粒度区分（全图统一跳过） | 整步残差/速度外推 | 需双流同步外推（实测 20 步中段隔步跳 4 步 `TaylorSeer-4` 音频 `Log-Mel Cos=0.9844`） | **20 步强（实测阻尼一阶 `TaylorSeer-4` 净增 `+17–26%` 且 `ΔSSIM ≥ 0`）；4 步 Turbo 崩坏** | **完美正交**（与 `M3-Phase` + `Sol-Attn` + `Sage2++` 乘性叠加） | **是** |
 | **`Radial Attention`** | Li et al. (MIT HAN Lab), [arXiv:2506.19852](https://arxiv.org/abs/2506.19852) / [GitHub](https://github.com/mit-han-lab/radial-attention) | **静态 $O(n \log n)$ 稀疏注意力**（时空能量指数衰减掩码） | 空间/时间距离越远窗口指数收缩 | N/A（注意力核替换） | 静态局部掩码易切断视频-音频全局对齐，需加全局 Sink | 20+ 步长视频表现极佳，通常需轻量 LoRA 微调保画质 | 与 Token 合并部分竞争，与 NVFP4 正交 | **微调最佳** |
 | **`Sparse VideoGen (SVG / SVG2)`** | Xi et al., [arXiv:2502.01776](https://arxiv.org/abs/2502.01776), NeurIPS Spotlight [arXiv:2505.18875](https://arxiv.org/abs/2505.18875) / [GitHub](https://github.com/svg-project/Sparse-VideoGen) | **动态块稀疏注意力**（SVG2 语义重排 + Flash k-Means） | 语义聚类自动将相似/关联块聚在一起计算 | N/A | 面向纯视频（CogVideoX / Wan / Hunyuan），未内置 H3 音频行稠密保真 | 双通（约 `~2×`） | 与 NVFP4 正交；和 M3 属同层级叠加项 | **是** |
 | **`Sol-Attn` (`BlockSparseAttention`)** | NVIDIA NVlabs [arXiv:2607.24027](https://arxiv.org/abs/2607.24027), [arXiv:2606.23743](https://arxiv.org/abs/2606.23743) / ComfyUI 原生 | **在线块路由稀疏注意力 + 长尾代理补偿**（单次 Online Softmax） | 按每头分布动态阈值 `tau` 路由，保留长尾近似不硬丢弃 | 长尾代理修正 | **原生 H3 级保护**：`sink_conditioning="exact_kv_and_rows"` 保证文本/音频全稠密 | 双通（但 16 GB 显卡需配 M3 + `--reserve-vram` 防 WDDM 悬崖） | **与 `M3-Phase` + `NVFP4-HQ` 黄金三连叠加** | **是** |
-| **`SageAttention 1 / 2 / 3`** | Zhang et al. (`thu-ml`) [arXiv:2410.02367](https://arxiv.org/abs/2410.02367), [2411.10958](https://arxiv.org/abs/2411.10958), [2505.21136](https://arxiv.org/abs/2505.21136), NeurIPS Spotlight [2505.11594](https://arxiv.org/abs/2505.11594) / [GitHub](https://github.com/thu-ml/SageAttention) | **注意力算子低比特量化**（v1 INT8, v2 INT4+FP8, v3 Blackwell 原生微块 FP4） | 逐块/逐线程平滑离群值 | N/A（底层算子核） | 全模态通用（仅替换稠密/分块注意力矩阵乘） | 100% 全步数通用 | **完全正交底层乘数**（可作为 Phase 1 稠密步与稀疏块内的最终核加速） | **是** |
+| **`SageAttention 1 / 2 / 3`** | Zhang et al. (`thu-ml`) [arXiv:2410.02367](https://arxiv.org/abs/2410.02367), [2411.10958](https://arxiv.org/abs/2411.10958), [2505.21136](https://arxiv.org/abs/2505.21136), NeurIPS Spotlight [2505.11594](https://arxiv.org/abs/2505.11594) / [GitHub](https://github.com/thu-ml/SageAttention) | **注意力算子低比特量化**（v1 INT8, v2/v2++ INT8+FP8, v3 Blackwell 原生微块 FP4） | 逐块/逐线程平滑离群值 | N/A（底层算子核） | 全模态通用（仅替换稠密/分块注意力矩阵乘） | 100% 全步数通用（本机 RTX 5070 Ti 实测 `Sage2++` 单算子 `6.67×`、端到端 `1.62×`；`Sage3` Win 社区轮子存在对齐 bug） | **完全正交底层乘数**（专治 `sol-attn` 开启前 5 步稠密瓶颈） | **是** |
+
+### 表 3B：同靶标 MiniMax H3 行业前沿加速方案横向对比（公开数据量级参考）
+
+> *口径声明：不同研究团队使用的 GPU（数据中心卡 / RTX 5090 vs. 本机 16 GB RTX 5070 Ti Windows WDDM）、视频长度、计时范围及是否叠加编译引擎/量化存在差异，下表严格标注**“单算法净提速”与“全栈组合提速”**，仅作量级与工程定位参考，不作跨硬件直接排名。*
+
+| 加速方案 | 研发方 / 来源 | 方案类型 | 公开 / 实测提速倍数 | 核心技术构成与定位差异 |
+| :--- | :--- | :--- | :---: | :--- |
+| **`M3-Phase`（单算法净值）** | **本项目（纯 PyTorch 节点）** | 单项算法（零训练） | **`1.24×–1.34×`** | 纯时序运动门控 Token 合并 + 残差保真还原；定位为**可叠在任意方案上的正交插件** |
+| **`ComfyUI-H3-Hourglass`** | 开源社区 (`alisson-anjos`) | 单项算法（含微探针） | `1.70×–1.85×` *(5090 2K)* | 空间轴 `2×2` 合并 + 22 KB 人脸探针；与 `M3-Phase` 压缩维度正交 |
+| **`SVG-EAR` / `SVG2` / `SVOO`** | 学术研究团队 | 稀疏注意力算法 | `2.11× / 2.16× / 2.20×` | 面向视频 DiT 的动态块稀疏注意力机制 |
+| **`Sol-H3`** | NVIDIA NVlabs | 稀疏注意力算法 | `2.28×` | `Sol-Attn` 在线块路由稀疏注意力（ComfyUI 原生内置） |
+| **`M3-Phase v1` 三核栈** | **本项目（16GB 消费卡）** | 软硬协同组合栈 | **`2.25×–2.35×`** *(56f `61.7–65.4s`)* | `NVFP4-HQ` + `Sol-Attn` + `M3-Phase` + `--reserve-vram 3.5`（含 WDDM 破案） |
+| **`Spark-H3`** | 学术研究团队 ([arXiv:2611.24256](https://arxiv.org/html/2611.24256v1)) | 稀疏/加速研究方案 | `2.49×` | 面向 MiniMax H3 的前沿学术加速方法 |
+| **`M3-Phase Gen 5` 五核栈（56f）** | **本项目（16GB 消费卡）** | 全开源零训练组合栈 | **`3.06×`** *(vs NVFP4 SDPA)*<br>**`3.38×`** *(vs INT8 `153.6s→45.4s`)* | `NVFP4-HQ` + **`Sage2++`** + `Sol-Attn(0.2)` + **`M3-Phase20`** + **`TaylorSeer-4`**；纯 ComfyUI 即插即用、零训练、零专用编译引擎 |
+| **`M3-Phase Gen 5` 五核栈（124f / 5.17s）** | **本项目（16GB 消费卡）** | 全开源零训练组合栈 | **`2.39×`** *(vs Sage2++ Dense `269.5s→112.9s`)* | 长视频 $S=37,804$ 下相对 `Sage2++ Dense` 提速比进一步从 56f 的 `1.89×` 放大至 `2.39×`（相对原 SDPA 约 `~4×`） |
+| **`Sol Engine` 全套引擎** | NVIDIA 官方 ([Sol-Engine H3](https://nvlabs.github.io/Sana/Sol-Engine/H3-OnDevice/)) | 厂商级定制推理引擎 | **`4.52×`** | 含底层定制推理引擎深度编译 + 全栈算子融合 + 量化与稀疏一体化优化（工程上限参考） |
+
+**客观定位总结**：
+- 如果只看 **`M3-Phase` 单个算法**，它的独立净收益是 **`1.24×–1.34×`**，并不追求单挑厂商级底层推理引擎；
+- 它的核心竞争力在于**“零训练、零校准、纯 PyTorch 几十行即插即用、严格正交叠加”**：在最受限的 **16 GB 消费级 Windows 显卡** 上，把 `M3-Phase` 与开源生态的 `NVFP4-HQ`、`SageAttention 2++`、`Sol-Attn`、`TaylorSeer-4` 及 WDDM 显存守卫拼装成一套无需定制 C++ 引擎的全栈方案后，端到端实测已经达到 **`3.06×–3.38×`（56f `45.39s`）** 与 **5.17s 长视频 `112.89s`（`2.39×` vs Sage2++）**，成为当前 16 GB ComfyUI 用户即可直接复现的极高性价比工程解。
 
 ### 4.1 深度对决：`M3-Phase` vs. `ComfyUI-H3-Hourglass`（两大 H3 专属加速范式）
 
@@ -326,15 +346,13 @@
 #### 升级 4：早期极端静态背景 4 帧级联压缩（**经 124 帧实测校准：降级为不推荐默认开启**）
 在 `56 帧` 时 2 帧对合并已将中段序列压掉 `32.5%`；原构想是在 `100–160 帧` 长视频早期高噪声段开启两级 4 帧级联压缩并逆序两级残差还原。但在 **表 2D（124 帧 / 5.17s）真机实测** 中发现：叠上 `sol-attn` 稀疏注意力后，4 帧级联仅比标准 2 帧 `M3-Phase20` 多省 `3.3 秒`（`112.89s → 109.58s`），却导致 `ROI SSIM` 从 `0.3797` 降至 `0.3180` 且引入黑板文字轻微抖动。因此正式将该特性**降级为实验性关闭项**，2s–5s 视频统一推荐标准 2 帧 `M3-Phase20`。
 
-#### 升级 5：Windows WDDM 自动显存守卫（口径统一校准确认为 `3.50 GB`）
-统一按 ComfyUI `--reserve-vram` 的真实语义（**为非模型工作区保留的物理显存下限**）定义公式，使公式、正文与代码三者严格自洽：
-$$H_{\text{reserve}}(\text{GB}) = \operatorname{clip}\!\Big(W_{\text{act}}(S) + \mathbb{I}_{\text{sparse}}\cdot W_{\text{sol}}(S) + M_{\text{os}} + M_{\text{margin}},\;\; 0,\;\; 0.35\,V_{\text{phys}}\Big)$$
-- **实测锚定系数校核**（RTX 5070 Ti $V_{\text{phys}} = 16.0\text{ GB}$、Windows WDDM、`NVFP4-HQ` $M_{\text{model}} = 14.44\text{ GB}$、768p/56f $S = 17,357$、`use_sparse=True`）：
-  - 稠密激活缓冲 $W_{\text{act}}(17357) = 1.40 + 0.35 \times 1.0 = \mathbf{1.75\text{ GB}}$
-  - `sol-attn` 稀疏额外工作区 $W_{\text{sol}}(17357) = 0.65 \times 1.0 = \mathbf{0.65\text{ GB}}$（两者合计 **`2.40 GB`**，与实测 `PeakAlloc = 2.37–2.47 GB` 精确吻合！）
-  - Windows DWM/WDDM 桌面常驻开销 $M_{\text{os}} = \mathbf{0.80\text{ GB}}$（与空载 `nvidia-smi` 实测 `768 MiB` 精确吻合！）
-  - 安全防抖余量 $M_{\text{margin}} = \mathbf{0.30\text{ GB}}$
-  - **三方严格一致结果**：$H_{\text{reserve}} = 1.75 + 0.65 + 0.80 + 0.30 = \mathbf{3.50\text{ GB}}$！当 $M_{\text{model}} + H_{\text{reserve}} > V_{\text{phys}}$（如 `14.44 + 3.50 = 17.94 > 16.0`）时，自动提示/注入 `--reserve-vram 3.50`，将 `comfy-aimdo` 模型常驻上限安全封顶在 `~12.5 GB`；而在 24 GB 显卡上（`17.94 <= 24.0`）则无需强制降常驻权重。
+#### 升级 5：Windows WDDM 自动显存守卫（经 56f 与 124f 双档实测校准：`3.5 GB` / `5.5 GB`）
+统一按 ComfyUI `--reserve-vram` 的真实语义（**为非模型工作区保留的物理显存下限**）定义公式，并用 56 帧（$S=17,357$, 实测 `PeakAlloc = 2.38–2.47 GB`）与 124 帧（$S=37,804$, 实测 `PeakAlloc = 5.06–5.11 GB`）双锚点校准：
+$$H_{\text{reserve}}(\text{GB}) = \operatorname{clip}\!\Big(W_{\text{act}}(S) + \mathbb{I}_{\text{sparse}}\cdot W_{\text{sol}}(S) + M_{\text{os}} + M_{\text{margin}},\;\; 0,\;\; 0.40\,V_{\text{phys}}\Big)$$
+- **双档实测锚定系数校核**（RTX 5070 Ti $V_{\text{phys}} = 16.0\text{ GB}$、Windows WDDM、`NVFP4-HQ` $M_{\text{model}} = 14.44\text{ GB}$、记 $k = S / 17357$）：
+  - **56f（$k=1.00$）**：$W_{\text{act}} + W_{\text{sol}} = 2.35\,k = \mathbf{2.35\text{ GB}}$（实测 `2.38–2.47 GB`）+ $M_{\text{os}} = 0.80\text{ GB}$ + $M_{\text{margin}} = 0.35\text{ GB}$ = **`3.50 GB`**（推荐 `--reserve-vram 3.5`）；
+  - **124f（$k=2.18$）**：$W_{\text{act}} + W_{\text{sol}} = 2.35\,k = \mathbf{5.12\text{ GB}}$（实测 `5.06–5.11 GB`，误差 `< 0.06 GB`！）+ $M_{\text{os}} = 0.80\text{ GB}$ + $M_{\text{margin}} = 0.35\text{ GB}$ ≈ **`6.27 GB`**（实测 `5.5 GB` 起步已可稳住零分页悬崖，推荐 `--reserve-vram 5.5`～`6.0`）；
+  - 而在 24 GB+ 显卡上（`14.44 + 6.27 <= 24.0`）则无需强制降常驻权重。
 
 ### 5.2 经真机与源码校验的 `M3-Phase v2` 工程核心参考代码（PyTorch / ComfyUI Node）
 
@@ -348,14 +366,14 @@ import torch.nn.functional as F
 def compute_safe_vram_reserve_gb(
     model_size_gb: float, seq_len: int, use_sparse: bool, total_vram_gb: float
 ) -> float:
-    """Upgrade 5: Unified non-model VRAM reserve (--reserve-vram) matching measured 3.50 GB on 16GB Win10/11."""
+    """Upgrade 5: Unified non-model VRAM reserve (--reserve-vram) calibrated on both 56f (2.4GB) and 124f (5.1GB)."""
     is_windows = (platform.system() == "Windows")
     scale = seq_len / 17357.0
-    act_gb = 1.40 + 0.35 * scale                           # 1.75 GB @ 768p/56f
-    sparse_ws_gb = (0.65 * scale) if use_sparse else 0.0   # +0.65 GB => 2.40 GB PeakAlloc (measured 2.37-2.47 GB)
+    act_gb = 2.25 * scale                                  # ~2.25 GB @ 56f, ~4.90 GB @ 124f
+    sparse_ws_gb = (0.15 * scale) if use_sparse else 0.0   # => ~2.40 GB @ 56f, ~5.23 GB @ 124f (measured 2.38 / 5.10 GB)
     os_overhead = 0.80 if is_windows else 0.30             # 0.80 GB Windows DWM/WDDM (measured ~768 MiB idle)
     safety_margin = 0.30 if is_windows else 0.15
-    reserve = act_gb + sparse_ws_gb + os_overhead + safety_margin  # Exact 3.50 GB @ 768p/56f Windows+Sparse
+    reserve = act_gb + sparse_ws_gb + os_overhead + safety_margin  # ~3.50 GB @ 56f, ~6.3 GB @ 124f (5.5+ GB safe)
     if model_size_gb + reserve <= total_vram_gb:
         # Plenty of physical VRAM (e.g. 24GB/32GB GPU): no forced weight offload needed
         return 0.0
